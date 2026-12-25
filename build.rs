@@ -415,6 +415,7 @@ const ALLOWLIST_FN: &'static [&'static str] = &[
     "GLSLangDestructCompiler",
     "GLSLangCompile",
     "GLSLangClearResults",
+    "GLSLangGetTranslationWork",
     "GLSLangGetShaderVersion",
     "GLSLangGetShaderOutputType",
     "GLSLangGetObjectCode",

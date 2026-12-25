@@ -57,6 +57,11 @@ extern "C" void GLSLangClearResults(const ShHandle handle)
     sh::ClearResults(handle);
 }
 
+extern "C" uint64_t GLSLangGetTranslationWork(const ShHandle handle)
+{
+    return sh::GetTranslationWork(handle);
+}
+
 extern "C" int GLSLangGetShaderVersion(const ShHandle handle)
 {
     return sh::GetShaderVersion(handle);

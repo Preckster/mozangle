@@ -38,10 +38,12 @@ class ClampIndirectIndicesTraverser : public TIntermTraverser
         }
 
         // Apply the transformation to the left and right nodes
-        bool valid = ClampIndirectIndices(mCompiler, node->getLeft(), mSymbolTable);
-        ASSERT(valid);
-        valid = ClampIndirectIndices(mCompiler, node->getRight(), mSymbolTable);
-        ASSERT(valid);
+        if (!ClampIndirectIndices(mCompiler, node->getLeft(), mSymbolTable) ||
+            !ClampIndirectIndices(mCompiler, node->getRight(), mSymbolTable))
+        {
+            // The update of the whole tree fails for the same reason.
+            return false;
+        }
 
         // Generate clamp(right, 0, N), where N is the size of the array being indexed minus 1.  If
         // the array is runtime-sized, the length() method is called on it.

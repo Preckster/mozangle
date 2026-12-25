@@ -88,8 +88,7 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
             // Compute the std140 layout of this variable, assuming
             // it's a member of a block (which it might not be).
             const TypeSize typeSize = getTypeSize(variableType);
-            const size_t variableSize =
-                ValueOrMax(typeSize.components * BlockLayoutEncoder::kBytesPerComponent);
+            const size_t variableSize = getSizeInBytes(typeSize);
             if (mLimits.MaxVariableSizeInBytes && variableSize > mLimits.MaxVariableSizeInBytes)
             {
                 error(asSymbol->getLine(),
@@ -127,6 +126,26 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
         return true;
     }
 
+    // A parameter is a variable of its function. An |out| parameter is written member by member.
+    void visitFunctionPrototype(TIntermFunctionPrototype *node) override
+    {
+        const TFunction *function = node->getFunction();
+        for (size_t paramIndex = 0; paramIndex < function->getParamCount(); ++paramIndex)
+        {
+            const size_t paramSize =
+                getSizeInBytes(getTypeSize(function->getParam(paramIndex)->getType()));
+            if ((mLimits.MaxVariableSizeInBytes && paramSize > mLimits.MaxVariableSizeInBytes) ||
+                (mLimits.MaxPrivateVariableSizeInBytes &&
+                 paramSize > mLimits.MaxPrivateVariableSizeInBytes))
+            {
+                error(node->getLine(),
+                      "Size of function parameter exceeds implementation-defined limit",
+                      function->name());
+                return;
+            }
+        }
+    }
+
     void validateTotalPrivateVariableSize()
     {
         if (mTotalPrivateVariablesSize > mLimits.MaxPrivateVariableSizeInBytes)
@@ -154,6 +173,11 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
     static size_t ValueOrMax(const CheckedSize &size)
     {
         return size.ValueOrDefault(std::numeric_limits<size_t>::max());
+    }
+
+    static size_t getSizeInBytes(const TypeSize &size)
+    {
+        return ValueOrMax(size.components * BlockLayoutEncoder::kBytesPerComponent);
     }
 
     static CheckedSize Align(CheckedSize size, size_t alignment)

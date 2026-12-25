@@ -70,18 +70,24 @@ void TIntermNode::traverse(TIntermTraverser *it)
 void TIntermSymbol::traverse(TIntermTraverser *it)
 {
     TIntermTraverser::ScopedNodeInTraversalPath addToPath(it, this);
+    if (it->isStopped())
+        return;
     it->visitSymbol(this);
 }
 
 void TIntermConstantUnion::traverse(TIntermTraverser *it)
 {
     TIntermTraverser::ScopedNodeInTraversalPath addToPath(it, this);
+    if (it->isStopped())
+        return;
     it->visitConstantUnion(this);
 }
 
 void TIntermFunctionPrototype::traverse(TIntermTraverser *it)
 {
     TIntermTraverser::ScopedNodeInTraversalPath addToPath(it, this);
+    if (it->isStopped())
+        return;
     it->visitFunctionPrototype(this);
 }
 
@@ -225,8 +231,11 @@ TIntermTraverser::TIntermTraverser(bool preVisit,
       mMaxAllowedDepth(std::numeric_limits<int>::max()),
       mInGlobalScope(true),
       mSymbolTable(symbolTable),
-      mCurrentChildIndex(0)
+      mCurrentChildIndex(0),
+      mAllocator(GetGlobalPoolAllocator()),
+      mStopsAtWorkLimit(false)
 {
+    ASSERT(mAllocator);
     // Only enabling inVisit is not supported.
     ASSERT(!(inVisit && !preVisit && !postVisit));
 }
@@ -524,6 +533,12 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
         // The std::stable_sort call above will automatically guarantee this.
         const NodeInsertMultipleEntry &insertion = mInsertions[mInsertions.size() - ii - 1];
         ASSERT(insertion.parent);
+        // Each insertion moves the later children.
+        mAllocator->addWork(insertion.parent->getChildCount() / 256);
+        if (mAllocator->isWorkLimitExceeded())
+        {
+            return false;
+        }
         if (!insertion.insertionsAfter.empty())
         {
             bool inserted = insertion.parent->insertChildNodes(insertion.position + 1,
@@ -541,6 +556,15 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
     {
         const NodeUpdateEntry &replacement = mReplacements[ii];
         ASSERT(replacement.parent);
+
+        // The searches below: among the children of the parent, and among the later entries.
+        mAllocator->addWork((replacement.parent->getChildCount() + mReplacements.size() - ii) / 32);
+        if (mAllocator->isWorkLimitExceeded())
+        {
+            // The tree is only half updated, but nobody reads it after this.
+            return false;
+        }
+
         bool replaced =
             replacement.parent->replaceChildNode(replacement.original, replacement.replacement);
         ASSERT(replaced);

@@ -31,6 +31,8 @@
 // new and delete methods.
 //
 
+#include <stdint.h>
+
 #include "angleutils.h"
 #include "common/debug.h"
 
@@ -127,6 +129,18 @@ class PoolAllocator : angle::NonCopyable
     // user of it, as the model of use is to simultaneously deallocate everything at once by calling
     // pop(), and to not have to solve memory leak problems.
 
+    // The work of the translation that allocates here, in steps. An allocation counts by itself.
+    // What takes time without one is added by hand. The count is the same each time for the same
+    // source, which the time is not. |limit| is 0 for no limit.
+    void startCountingWork(uint64_t limit)
+    {
+        mWork      = 0;
+        mWorkLimit = limit;
+    }
+    void addWork(uint64_t steps) { mWork += steps; }
+    uint64_t getWork() const { return mWork; }
+    bool isWorkLimitExceeded() const { return mWorkLimit != 0 && mWork > mWorkLimit; }
+
     // Catch unwanted allocations.
     // TODO(jmadill): Remove this when we remove the global allocator.
     void lock();
@@ -174,6 +188,9 @@ class PoolAllocator : angle::NonCopyable
 #endif
 
     bool mLocked;
+
+    uint64_t mWork      = 0;
+    uint64_t mWorkLimit = 0;
 };
 
 }  // namespace angle

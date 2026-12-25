@@ -3803,6 +3803,10 @@ void yyfree(void *ptr, yyscan_t yyscanner)
 
 yy_size_t string_input(char *buf, yy_size_t max_size, yyscan_t yyscanner)
 {
+    // The source ends here if what was read of it took too much work.
+    if (GetGlobalPoolAllocator()->isWorkLimitExceeded())
+        return 0;
+
     angle::pp::Token token;
     yyget_extra(yyscanner)->getPreprocessor().lex(&token);
     yy_size_t len = token.type == angle::pp::Token::LAST ? 0 : token.text.size();

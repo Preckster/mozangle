@@ -337,6 +337,7 @@ void PoolAllocator::popAll()
 void *PoolAllocator::allocate(size_t numBytes)
 {
     ASSERT(!mLocked);
+    addWork(1 + numBytes / 64);
 
 #if !defined(ANGLE_DISABLE_POOL_ALLOC)
     //

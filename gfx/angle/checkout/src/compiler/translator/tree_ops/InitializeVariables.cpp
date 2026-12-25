@@ -189,6 +189,12 @@ void InsertInitCode(TCompiler *compiler,
 {
     for (const ShaderVariable &var : variables)
     {
+        // validateAST() ends the translation afterwards.
+        if (GetGlobalPoolAllocator()->isWorkLimitExceeded())
+        {
+            return;
+        }
+
         // Note that tempVariableName will reference a short-lived char array here - that's fine
         // since we're only using it to find symbols.
         ImmutableString tempVariableName(var.name.c_str(), var.name.length());
@@ -258,7 +264,9 @@ class InitializeLocalsTraverser : public TIntermTraverser
           mShaderVersion(shaderVersion),
           mCanUseLoopsToInitialize(canUseLoopsToInitialize),
           mHighPrecisionSupported(highPrecisionSupported)
-    {}
+    {
+        stopAtWorkLimit();
+    }
 
   protected:
     bool visitDeclaration(Visit visit, TIntermDeclaration *node) override
@@ -321,6 +329,11 @@ class InitializeLocalsTraverser : public TIntermTraverser
         {
             const TVariable *paramVariable = function->getParam(paramIndex);
             const TType &paramType         = paramVariable->getType();
+
+            if (isStopped())
+            {
+                break;
+            }
 
             if (paramType.getQualifier() != EvqParamOut)
             {

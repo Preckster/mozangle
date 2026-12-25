@@ -626,6 +626,11 @@ unsigned int TCompiler::getSharedMemorySize() const
 
 bool TCompiler::validateAST(TIntermNode *root)
 {
+    if (allocator.isWorkLimitExceeded())
+    {
+        return false;
+    }
+
     if (mCompileOptions.validateAST)
     {
         bool valid = ValidateAST(root, &mDiagnostics, mValidateASTOptions);
@@ -1034,6 +1039,11 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
                          &mOutputVaryings, &mSharedVariables, &mUniformBlocks,
                          &mShaderStorageBlocks, mResources.HashFunction, &mSymbolTable, mShaderType,
                          mExtensionBehavior, mResources, mTessControlShaderOutputVertices);
+        if (allocator.isWorkLimitExceeded())
+        {
+            // The lists are not complete.
+            return false;
+        }
         collectInterfaceBlocks();
         mVariablesCollected = true;
         if (compileOptions.useUnusedStandardSharedBlocks)
@@ -1224,7 +1234,12 @@ bool TCompiler::compile(const char *const shaderStrings[],
     }
 
     TScopedPoolAllocator scopedAlloc(&allocator);
+    allocator.startCountingWork(mResources.MaxTranslationWork);
     TIntermBlock *root = compileTreeImpl(shaderStrings, numStrings, compileOptions);
+    if (allocator.isWorkLimitExceeded())
+    {
+        return refuseForWork();
+    }
 
     if (root)
     {
@@ -1236,7 +1251,12 @@ bool TCompiler::compile(const char *const shaderStrings[],
         if (compileOptions.objectCode)
         {
             PerformanceDiagnostics perfDiagnostics(&mDiagnostics);
-            if (!translate(root, compileOptions, &perfDiagnostics))
+            const bool translated = translate(root, compileOptions, &perfDiagnostics);
+            if (allocator.isWorkLimitExceeded())
+            {
+                return refuseForWork();
+            }
+            if (!translated)
             {
                 return false;
             }
@@ -1280,6 +1300,14 @@ bool TCompiler::compile(const char *const shaderStrings[],
         // memory will be freed in a big chunk by the PoolAllocator.
         return true;
     }
+    return false;
+}
+
+bool TCompiler::refuseForWork()
+{
+    // Nothing of an incomplete translation may be read, also not a complaint about its end.
+    clearResults();
+    mDiagnostics.globalError("this shader takes too much work to translate");
     return false;
 }
 

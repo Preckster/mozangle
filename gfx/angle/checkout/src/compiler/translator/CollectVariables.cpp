@@ -59,9 +59,13 @@ VarT *FindVariable(const ImmutableString &name, std::vector<VarT> *infoList)
     for (size_t ii = 0; ii < infoList->size(); ++ii)
     {
         if (name == (*infoList)[ii].name)
+        {
+            GetGlobalPoolAllocator()->addWork(ii / 8);
             return &((*infoList)[ii]);
+        }
     }
 
+    GetGlobalPoolAllocator()->addWork(infoList->size() / 8);
     return nullptr;
 }
 
@@ -318,7 +322,10 @@ CollectVariablesTraverser::CollectVariablesTraverser(
       mShaderType(shaderType),
       mExtensionBehavior(extensionBehavior),
       mResources(resources)
-{}
+{
+    // The caller does not use the lists if the limit is exceeded.
+    stopAtWorkLimit();
+}
 
 std::string CollectVariablesTraverser::getMappedName(const TSymbol *symbol) const
 {
@@ -728,6 +735,9 @@ void CollectVariablesTraverser::setFieldOrVariableProperties(const TType &type,
                                                              ShaderVariable *variableOut) const
 {
     ASSERT(variableOut);
+
+    // These lists are not allocated from the pool, so they have to be counted here.
+    GetGlobalPoolAllocator()->addWork(16);
 
     variableOut->staticUse       = staticUse;
     variableOut->isShaderIOBlock = isShaderIOBlock;

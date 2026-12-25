@@ -355,6 +355,8 @@ void InitBuiltInResources(ShBuiltInResources *resources)
     // the GPU registers anyway.
     resources->MaxVariableSizeInBytes        = static_cast<size_t>(2) * 1024 * 1024 * 1024;
     resources->MaxPrivateVariableSizeInBytes = static_cast<size_t>(1) * 1024 * 1024;
+
+    resources->MaxTranslationWork = 0;
 }
 
 //
@@ -435,6 +437,13 @@ void ClearResults(const ShHandle handle)
     TCompiler *compiler = GetCompilerFromHandle(handle);
     ASSERT(compiler);
     compiler->clearResults();
+}
+
+uint64_t GetTranslationWork(const ShHandle handle)
+{
+    TCompiler *compiler = GetCompilerFromHandle(handle);
+    ASSERT(compiler);
+    return compiler->getWork();
 }
 
 int GetShaderVersion(const ShHandle handle)

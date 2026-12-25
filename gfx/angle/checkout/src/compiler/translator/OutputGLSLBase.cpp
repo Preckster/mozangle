@@ -100,7 +100,10 @@ TOutputGLSLBase::TOutputGLSLBase(TCompiler *compiler,
                                     compileOptions.pls.type ==
                                         ShPixelLocalStorageType::FramebufferFetch),
       mCompileOptions(compileOptions)
-{}
+{
+    // The text is thrown away if the limit is exceeded.
+    stopAtWorkLimit();
+}
 
 void TOutputGLSLBase::writeInvariantQualifier(const TType &type)
 {

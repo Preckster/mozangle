@@ -44,29 +44,29 @@ class TInfoSinkBase
     {
         TPersistStringStream stream = sh::InitializeStream<TPersistStringStream>();
         stream << t;
-        sink.append(stream.str());
+        append(stream.str());
         return *this;
     }
     // Override << operator for specific types. It is faster to append strings
     // and characters directly to the sink.
     TInfoSinkBase &operator<<(char c)
     {
-        sink.append(1, c);
+        append(TPersistString(1, c));
         return *this;
     }
     TInfoSinkBase &operator<<(const char *str)
     {
-        sink.append(str);
+        append(str);
         return *this;
     }
     TInfoSinkBase &operator<<(const TPersistString &str)
     {
-        sink.append(str);
+        append(str);
         return *this;
     }
     TInfoSinkBase &operator<<(const TString &str)
     {
-        sink.append(str.c_str());
+        append(str.c_str());
         return *this;
     }
     TInfoSinkBase &operator<<(const ImmutableString &str);
@@ -93,14 +93,14 @@ class TInfoSinkBase
             stream.precision(8);
             stream << f;
         }
-        sink.append(stream.str());
+        append(stream.str());
         return *this;
     }
     // Write boolean values as their names instead of integral value.
     TInfoSinkBase &operator<<(bool b)
     {
         const char *str = b ? "true" : "false";
-        sink.append(str);
+        append(str);
         return *this;
     }
 
@@ -134,6 +134,10 @@ class TInfoSinkBase
     }
 
   private:
+    // Counts the text as work of the translation.
+    void append(const TPersistString &str);
+    void append(const char *str);
+
     // The data in the info sink is either in human readable form (|sink|) or binary (|binarySink|).
     TPersistString sink;
     BinaryBlob binarySink;

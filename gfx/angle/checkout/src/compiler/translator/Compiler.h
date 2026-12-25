@@ -109,6 +109,7 @@ class TCompiler : public TShHandleBase
 
     // Get results of the last compilation.
     int getShaderVersion() const { return mShaderVersion; }
+    uint64_t getWork() const { return allocator.getWork(); }
     TInfoSink &getInfoSink() { return mInfoSink; }
 
     bool specifyEarlyFragmentTests() { return mEarlyFragmentTestsSpecified = true; }
@@ -195,7 +196,8 @@ class TCompiler : public TShHandleBase
 
     sh::GLenum getShaderType() const { return mShaderType; }
 
-    // Validate the AST and produce errors if it is inconsistent.
+    // Validate the AST and produce errors if it is inconsistent. Every pass ends with this, so it is
+    // also where a translation ends that takes too much work.
     bool validateAST(TIntermNode *root);
     // Some transformations may need to temporarily disable validation until they are complete.  A
     // set of disable/enable helpers are used for this purpose.
@@ -290,6 +292,8 @@ class TCompiler : public TShHandleBase
 
     // Check if shader version meets the requirement.
     bool checkShaderVersion(TParseContext *parseContext);
+    // Always false.
+    bool refuseForWork();
 
     // Does checks that need to be run after parsing is complete and returns true if they pass.
     bool checkAndSimplifyAST(TIntermBlock *root,

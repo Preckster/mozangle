@@ -227,3 +227,121 @@ fn test_comma() {
     assert!(kept.contains("2.0"), "{}", kept);
     assert!(kept.contains("_ua = _uu"), "{}", kept);
 }
+
+#[test]
+fn test_size_of_a_parameter() {
+    let translate = |fields: usize| {
+        let mut resources = BuiltInResources::default();
+        resources.MaxVariableSizeInBytes = 160;
+        let source = format!(
+            "struct S {{ vec4 a[{fields}]; }}; void f(out S s, float b) {{ s.a[0] = vec4(b); }} \
+             void main() {{}}"
+        );
+        translate_webgl2(&source, &resources)
+    };
+    assert!(translate(10).is_ok(), "{:?}", translate(10));
+    let log = translate(11).expect_err("a parameter that is too large");
+    assert!(log.contains("Size of function parameter"), "{}", log);
+}
+
+#[test]
+fn test_a_source_is_not_read_to_its_end() {
+    let work = |limit: u64| {
+        let mut resources = BuiltInResources::default();
+        resources.MaxTranslationWork = limit;
+        init();
+        let compiler = ShaderValidator::for_webgl(0x8B30, Output::GlslCompat, &resources).unwrap();
+        let source = format!(
+            "void main() {{ {} }}",
+            "gl_FragColor.x += 1.0; ".repeat(5_000)
+        );
+        let _ = compiler.compile(&[&source], CompileOptions::mozangle());
+        compiler.translation_work()
+    };
+    let (all, first) = (work(0), work(1));
+    assert!(first < all / 50, "{} of {}", first, all);
+}
+
+/// Sources whose work is in different parts of the translation.
+fn long_sources() -> [String; 4] {
+    let many = |count: usize, part: &str| part.repeat(count);
+    let functions: String = (0..100)
+        .map(|i| format!("void f{i}(out S s) {{ s.a.x = 1.0; }} "))
+        .collect();
+    let calls: String = (0..100).map(|i| format!("f{i}(s); ")).collect();
+    let fields: String = (0..50).map(|i| format!("vec4 b{i}; ")).collect();
+    [
+        format!("void main() {{ float a; {} }}", many(5_000, "a += 1.0; ")),
+        format!("void main() {{ float a; a = {} 1.0; }}", many(200, "a + ")),
+        format!(
+            "struct S {{ vec4 a; {fields} }}; {functions} out vec4 o; \
+             void main() {{ S s; {calls} o = s.a; }}"
+        ),
+        format!(
+            "uniform float u[10]; out vec4 o; void main() {{ {} }}",
+            many(1_000, "o.x += u[int(o.y)]; ")
+        ),
+    ]
+}
+
+#[test]
+fn test_the_limit_for_the_work() {
+    const FRAGMENT_SHADER: u32 = 0x8B30;
+    init();
+
+    for source in long_sources() {
+        let source = format!("#version 300 es\nprecision highp float;\n{source}");
+        let start = &source[..source.len().min(120)];
+        let translate = |limit: u64| {
+            let mut resources = BuiltInResources::default();
+            resources.MaxTranslationWork = limit;
+            let compiler =
+                ShaderValidator::for_webgl2(FRAGMENT_SHADER, Output::Glsl330Core, &resources)
+                    .unwrap();
+            let mut options = CompileOptions::mozangle();
+            options.set_initializeUninitializedLocals(1);
+            options.set_initOutputVariables(1);
+            let result = compiler.compile(&[&source], options);
+            // A compiler can be used again, and counts from the start.
+            let work = compiler.translation_work();
+            assert_eq!(compiler.compile(&[&source], options), result, "{}", start);
+            assert_eq!(compiler.translation_work(), work, "{}", start);
+            (
+                result.is_ok(),
+                compiler.object_code(),
+                compiler.info_log(),
+                work,
+            )
+        };
+
+        let (is_valid, text, log, work) = translate(0);
+        assert!(is_valid, "{}: {}", start, log);
+        assert!(work > 1_000, "{}: {}", start, work);
+
+        // The whole of its work is allowed, and one step less is not.
+        assert_eq!(translate(work), (true, text, log, work), "{}", start);
+        // Wherever it ends, there is one line in the log and no text.
+        for limit in (1..40).map(|part| work * part / 40).chain([1, work - 1]) {
+            let (is_valid, text, log, used) = translate(limit);
+            assert!(!is_valid, "{}: {} of {}", start, limit, work);
+            assert_eq!(text, "", "{}: {} of {}", start, limit, work);
+            assert!(
+                log.contains("too much work") && log.lines().count() == 1,
+                "{}: {} of {}: {}",
+                start,
+                limit,
+                work,
+                log
+            );
+            // It ends soon: at the next token, node or pass.
+            assert!(
+                used > limit && used <= limit + work / 4,
+                "{}: {} of {}, {}",
+                start,
+                limit,
+                work,
+                used
+            );
+        }
+    }
+}
