@@ -99,12 +99,19 @@ class TIntermTraverser : angle::NonCopyable
   protected:
     void setMaxAllowedDepth(int depth);
 
+    // Visit no further node once the translation has taken too much work. Only for a traverser that
+    // may miss nodes: what it found is not complete then. A pass without this ends as always, and
+    // validateAST() ends the translation after it.
+    void stopAtWorkLimit() { mStopsAtWorkLimit = true; }
+    bool isStopped() const { return mStopsAtWorkLimit && mAllocator->isWorkLimitExceeded(); }
+
     // Should only be called from traverse*() functions
     bool incrementDepth(TIntermNode *current)
     {
         mMaxDepth = std::max(mMaxDepth, static_cast<int>(mPath.size()));
         mPath.push_back(current);
-        return mMaxDepth < mMaxAllowedDepth;
+        mAllocator->addWork(1);
+        return mMaxDepth < mMaxAllowedDepth && !isStopped();
     }
 
     // Should only be called from traverse*() functions
@@ -330,6 +337,10 @@ class TIntermTraverser : angle::NonCopyable
     TVector<TIntermNode *> mPath;
     // The current child of parent being traversed.
     size_t mCurrentChildIndex;
+
+    // Counts the visited nodes.
+    angle::PoolAllocator *mAllocator;
+    bool mStopsAtWorkLimit;
 
     // All the code blocks from the root to the current node's parent during traversal.
     std::vector<ParentBlock> mParentBlockStack;

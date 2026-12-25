@@ -6,7 +6,9 @@
 
 #include "compiler/translator/util.h"
 
+#include <cstring>
 #include <limits>
+#include <string>
 
 #include "common/utilities.h"
 #include "compiler/preprocessor/numeric_lex.h"
@@ -1005,6 +1007,25 @@ bool IsRedeclarableBuiltIn(const ImmutableString &name)
 {
     return name == "gl_ClipDistance" || name == "gl_CullDistance" || name == "gl_LastFragData" ||
            name == "gl_PerVertex" || name == "gl_Position" || name == "gl_PointSize";
+}
+
+bool AppendMangledTypeName(const TType &type, size_t paramCount, std::string *name)
+{
+    // Longer than the name of any built-in function: a pass that calls one always finds it.
+    constexpr size_t kLongName = 2048;
+
+    const char *typeName    = type.getMangledName();
+    const size_t nameLength = strlen(typeName);
+    GetGlobalPoolAllocator()->addWork(nameLength / 16);
+    if (name->size() + nameLength > kLongName && GetGlobalPoolAllocator()->isWorkLimitExceeded())
+    {
+        name->resize(name->find('(') + 1);
+        *name += '?';
+        *name += std::to_string(paramCount);
+        return false;
+    }
+    name->append(typeName, nameLength);
+    return true;
 }
 
 size_t FindFieldIndex(const TFieldList &fieldList, const char *fieldName)

@@ -685,6 +685,10 @@ struct ShBuiltInResources
     // Variable size limits for webgl-mode validation.
     size_t MaxVariableSizeInBytes;
     size_t MaxPrivateVariableSizeInBytes;
+
+    // The most steps that one translation may take (GetTranslationWork). A shader that needs more
+    // is refused. Default is 0, no limit.
+    uint64_t MaxTranslationWork;
 };
 
 //
@@ -764,6 +768,10 @@ bool Compile(const ShHandle handle,
 
 // Clears the results from the previous compilation.
 void ClearResults(const ShHandle handle);
+
+// Return the steps that the last compile took: allocations, visits of nodes and written text. They are
+// the same each time for the same source and options.
+uint64_t GetTranslationWork(const ShHandle handle);
 
 // Return the version of the shader language.
 int GetShaderVersion(const ShHandle handle);

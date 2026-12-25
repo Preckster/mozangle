@@ -353,8 +353,7 @@ class TParseContext : angle::NonCopyable
                                             const TSourceLoc &loc,
                                             const TVector<unsigned int> *arraySizes);
 
-    void checkDoesNotHaveDuplicateFieldName(const TFieldList::const_iterator begin,
-                                            const TFieldList::const_iterator end,
+    void checkDoesNotHaveDuplicateFieldName(const TFieldList *fields,
                                             const ImmutableString &name,
                                             const TSourceLoc &location);
     TFieldList *addStructFieldList(TFieldList *fields, const TSourceLoc &location);
@@ -429,7 +428,7 @@ class TParseContext : angle::NonCopyable
     void enterStructDeclaration(const TSourceLoc &line, const ImmutableString &identifier);
     void exitStructDeclaration();
 
-    void checkIsBelowStructNestingLimit(const TSourceLoc &line, const TField &field);
+    void checkIsBelowStructNestingLimit(const TSourceLoc &line, TField &field);
 
     TIntermSwitch *addSwitch(TIntermTyped *init,
                              TIntermBlock *statementList,
@@ -810,6 +809,9 @@ class TParseContext : angle::NonCopyable
     bool mHasAnyPreciseType;
 
     AdvancedBlendEquations mAdvancedBlendEquations;
+
+    // The names in each list of fields that was read so far.
+    TMap<const TFieldList *, TSet<ImmutableString>> mFieldNames;
 
     // Track when we add new scope for func body in ESSL 1.00 spec
     bool mFunctionBodyNewScope;

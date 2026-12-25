@@ -7,6 +7,8 @@
 #ifndef COMPILER_TRANSLATOR_TYPES_H_
 #define COMPILER_TRANSLATOR_TYPES_H_
 
+#include <bitset>
+
 #include "common/angleutils.h"
 #include "common/debug.h"
 
@@ -59,10 +61,10 @@ class TFieldListCollection : angle::NonCopyable
   public:
     const TFieldList &fields() const { return *mFields; }
 
-    bool containsArrays() const;
-    bool containsMatrices() const;
-    bool containsType(TBasicType t) const;
-    bool containsSamplers() const;
+    bool containsArrays() const { return contents().arrays; }
+    bool containsMatrices() const { return contents().matrices; }
+    bool containsType(TBasicType t) const { return contents().types[t]; }
+    bool containsSamplers() const { return contents().samplers; }
 
     size_t objectSize() const;
     // How many locations the field list consumes as a uniform.
@@ -76,12 +78,27 @@ class TFieldListCollection : angle::NonCopyable
     const TFieldList *mFields;
 
   private:
+    // What the fields contain, at any depth. Looked up once for each list, because the parser asks
+    // for it at each use of a variable.
+    struct Contents
+    {
+        bool known    = false;
+        bool arrays   = false;
+        bool matrices = false;
+        bool samplers = false;
+        std::bitset<EbtLast + 1> types;
+    };
+
+    const Contents &contents() const;
+    int calculateLocationCount() const;
     size_t calculateObjectSize() const;
     int calculateDeepestNesting() const;
     TString buildMangledFieldList() const;
 
     mutable size_t mObjectSize;
     mutable int mDeepestNesting;
+    mutable int mLocationCount;
+    mutable Contents mContents;
     mutable TString mMangledFieldList;
 };
 

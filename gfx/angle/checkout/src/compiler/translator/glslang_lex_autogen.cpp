@@ -3803,9 +3803,15 @@ void yyfree(void *ptr, yyscan_t yyscanner)
 
 yy_size_t string_input(char *buf, yy_size_t max_size, yyscan_t yyscanner)
 {
+    // The source ends here if what was read of it took too much work.
+    if (GetGlobalPoolAllocator()->isWorkLimitExceeded())
+        return 0;
+
     angle::pp::Token token;
     yyget_extra(yyscanner)->getPreprocessor().lex(&token);
     yy_size_t len = token.type == angle::pp::Token::LAST ? 0 : token.text.size();
+    // A macro can repeat a long token many times.
+    GetGlobalPoolAllocator()->addWork(len / 16);
     if (len < max_size)
         memcpy(buf, token.text.c_str(), len);
     yyset_column(token.location.file, yyscanner);

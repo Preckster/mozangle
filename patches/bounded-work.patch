@@ -1,16 +1,181 @@
+diff --git a/gfx/angle/checkout/include/GLSLANG/ShaderLang.h b/gfx/angle/checkout/include/GLSLANG/ShaderLang.h
+index b120b75..788bead 100644
+--- a/gfx/angle/checkout/include/GLSLANG/ShaderLang.h
++++ b/gfx/angle/checkout/include/GLSLANG/ShaderLang.h
+@@ -685,6 +685,10 @@ struct ShBuiltInResources
+     // Variable size limits for webgl-mode validation.
+     size_t MaxVariableSizeInBytes;
+     size_t MaxPrivateVariableSizeInBytes;
++
++    // The most steps that one translation may take (GetTranslationWork). A shader that needs more
++    // is refused. Default is 0, no limit.
++    uint64_t MaxTranslationWork;
+ };
+ 
+ //
+@@ -765,6 +769,10 @@ bool Compile(const ShHandle handle,
+ // Clears the results from the previous compilation.
+ void ClearResults(const ShHandle handle);
+ 
++// Return the steps that the last compile took: allocations, visits of nodes and written text. They are
++// the same each time for the same source and options.
++uint64_t GetTranslationWork(const ShHandle handle);
++
+ // Return the version of the shader language.
+ int GetShaderVersion(const ShHandle handle);
+ 
+diff --git a/gfx/angle/checkout/src/common/PoolAlloc.cpp b/gfx/angle/checkout/src/common/PoolAlloc.cpp
+index eef033c..1380285 100644
+--- a/gfx/angle/checkout/src/common/PoolAlloc.cpp
++++ b/gfx/angle/checkout/src/common/PoolAlloc.cpp
+@@ -337,6 +337,7 @@ void PoolAllocator::popAll()
+ void *PoolAllocator::allocate(size_t numBytes)
+ {
+     ASSERT(!mLocked);
++    addWork(1 + numBytes / 64);
+ 
+ #if !defined(ANGLE_DISABLE_POOL_ALLOC)
+     //
+diff --git a/gfx/angle/checkout/src/common/PoolAlloc.h b/gfx/angle/checkout/src/common/PoolAlloc.h
+index 536848f..809f8f1 100644
+--- a/gfx/angle/checkout/src/common/PoolAlloc.h
++++ b/gfx/angle/checkout/src/common/PoolAlloc.h
+@@ -31,6 +31,8 @@
+ // new and delete methods.
+ //
+ 
++#include <stdint.h>
++
+ #include "angleutils.h"
+ #include "common/debug.h"
+ 
+@@ -127,6 +129,18 @@ class PoolAllocator : angle::NonCopyable
+     // user of it, as the model of use is to simultaneously deallocate everything at once by calling
+     // pop(), and to not have to solve memory leak problems.
+ 
++    // The work of the translation that allocates here, in steps. An allocation counts by itself.
++    // What takes time without one is added by hand. The count is the same each time for the same
++    // source, which the time is not. |limit| is 0 for no limit.
++    void startCountingWork(uint64_t limit)
++    {
++        mWork      = 0;
++        mWorkLimit = limit;
++    }
++    void addWork(uint64_t steps) { mWork += steps; }
++    uint64_t getWork() const { return mWork; }
++    bool isWorkLimitExceeded() const { return mWorkLimit != 0 && mWork > mWorkLimit; }
++
+     // Catch unwanted allocations.
+     // TODO(jmadill): Remove this when we remove the global allocator.
+     void lock();
+@@ -174,6 +188,9 @@ class PoolAllocator : angle::NonCopyable
+ #endif
+ 
+     bool mLocked;
++
++    uint64_t mWork      = 0;
++    uint64_t mWorkLimit = 0;
+ };
+ 
+ }  // namespace angle
+diff --git a/gfx/angle/checkout/src/compiler/translator/CollectVariables.cpp b/gfx/angle/checkout/src/compiler/translator/CollectVariables.cpp
+index d6c58be..783e10f 100644
+--- a/gfx/angle/checkout/src/compiler/translator/CollectVariables.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/CollectVariables.cpp
+@@ -55,13 +55,21 @@ BlockType GetBlockType(TQualifier qualifier)
+ template <class VarT>
+ VarT *FindVariable(const ImmutableString &name, std::vector<VarT> *infoList)
+ {
++    const auto countSearch = [&name](size_t count) {
++        GetGlobalPoolAllocator()->addWork(count * (16 + name.length()) / 192);
++    };
++
+     // TODO(zmo): optimize this function.
+     for (size_t ii = 0; ii < infoList->size(); ++ii)
+     {
+         if (name == (*infoList)[ii].name)
++        {
++            countSearch(ii);
+             return &((*infoList)[ii]);
++        }
+     }
+ 
++    countSearch(infoList->size());
+     return nullptr;
+ }
+ 
+@@ -318,7 +326,10 @@ CollectVariablesTraverser::CollectVariablesTraverser(
+       mShaderType(shaderType),
+       mExtensionBehavior(extensionBehavior),
+       mResources(resources)
+-{}
++{
++    // The caller does not use the lists if the limit is exceeded.
++    stopAtWorkLimit();
++}
+ 
+ std::string CollectVariablesTraverser::getMappedName(const TSymbol *symbol) const
+ {
+@@ -729,6 +740,9 @@ void CollectVariablesTraverser::setFieldOrVariableProperties(const TType &type,
+ {
+     ASSERT(variableOut);
+ 
++    // These lists are not allocated from the pool, so they have to be counted here.
++    GetGlobalPoolAllocator()->addWork(16);
++
+     variableOut->staticUse       = staticUse;
+     variableOut->isShaderIOBlock = isShaderIOBlock;
+     variableOut->isPatch         = isPatch;
+diff --git a/gfx/angle/checkout/src/compiler/translator/Common.h b/gfx/angle/checkout/src/compiler/translator/Common.h
+index 77907fc..938fb60 100644
+--- a/gfx/angle/checkout/src/compiler/translator/Common.h
++++ b/gfx/angle/checkout/src/compiler/translator/Common.h
+@@ -12,6 +12,7 @@
+ #include <map>
+ #include <sstream>
+ #include <string>
++#include <set>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -109,6 +110,13 @@ class TMap : public std::map<K, D, CMP, pool_allocator<std::pair<const K, D>>>
+     {}
+ };
+ 
++template <class K, class CMP = std::less<K>>
++class TSet : public std::set<K, CMP, pool_allocator<K>>
++{
++  public:
++    POOL_ALLOCATOR_NEW_DELETE
++};
++
+ // Basic implementation of C++20's span for use with pool-allocated containers (TVector) or static
+ // arrays.  This is used by the array sizes member of TType to allow arrayed types to be
+ // constexpr-constructed.
 diff --git a/gfx/angle/checkout/src/compiler/translator/Compiler.cpp b/gfx/angle/checkout/src/compiler/translator/Compiler.cpp
-index 05c1f8e..c2a88e4 100644
+index 05c1f8e..6836ecc 100644
 --- a/gfx/angle/checkout/src/compiler/translator/Compiler.cpp
 +++ b/gfx/angle/checkout/src/compiler/translator/Compiler.cpp
-@@ -723,9 +723,17 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
+@@ -626,6 +626,11 @@ unsigned int TCompiler::getSharedMemorySize() const
+ 
+ bool TCompiler::validateAST(TIntermNode *root)
+ {
++    if (allocator.isWorkLimitExceeded())
++    {
++        return false;
++    }
++
+     if (mCompileOptions.validateAST)
+     {
+         bool valid = ValidateAST(root, &mDiagnostics, mValidateASTOptions);
+@@ -723,9 +728,17 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
          return false;
      }
  
 -    if (shouldLimitTypeSizes() && !ValidateTypeSizeLimitations(mResources, root, &mSymbolTable, &mDiagnostics))
--    {
--        return false;
 +    if (shouldLimitTypeSizes())
-+    {
+     {
+-        return false;
 +        const bool checkUniforms =
 +            compileOptions.enforcePackingRestrictions && shouldCollectVariables(compileOptions);
 +        const int maxUniformVectors =
@@ -23,8 +188,241 @@ index 05c1f8e..c2a88e4 100644
      }
  
      if (!ValidateFragColorAndFragData(mShaderType, mShaderVersion, mSymbolTable, &mDiagnostics))
+@@ -1026,6 +1039,11 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
+                          &mOutputVaryings, &mSharedVariables, &mUniformBlocks,
+                          &mShaderStorageBlocks, mResources.HashFunction, &mSymbolTable, mShaderType,
+                          mExtensionBehavior, mResources, mTessControlShaderOutputVertices);
++        if (allocator.isWorkLimitExceeded())
++        {
++            // The lists are not complete.
++            return false;
++        }
+         collectInterfaceBlocks();
+         mVariablesCollected = true;
+         if (compileOptions.useUnusedStandardSharedBlocks)
+@@ -1216,7 +1234,12 @@ bool TCompiler::compile(const char *const shaderStrings[],
+     }
+ 
+     TScopedPoolAllocator scopedAlloc(&allocator);
++    allocator.startCountingWork(mResources.MaxTranslationWork);
+     TIntermBlock *root = compileTreeImpl(shaderStrings, numStrings, compileOptions);
++    if (allocator.isWorkLimitExceeded())
++    {
++        return refuseForWork();
++    }
+ 
+     if (root)
+     {
+@@ -1228,7 +1251,12 @@ bool TCompiler::compile(const char *const shaderStrings[],
+         if (compileOptions.objectCode)
+         {
+             PerformanceDiagnostics perfDiagnostics(&mDiagnostics);
+-            if (!translate(root, compileOptions, &perfDiagnostics))
++            const bool translated = translate(root, compileOptions, &perfDiagnostics);
++            if (allocator.isWorkLimitExceeded())
++            {
++                return refuseForWork();
++            }
++            if (!translated)
+             {
+                 return false;
+             }
+@@ -1275,6 +1303,14 @@ bool TCompiler::compile(const char *const shaderStrings[],
+     return false;
+ }
+ 
++bool TCompiler::refuseForWork()
++{
++    // Nothing of an incomplete translation may be read, also not a complaint about its end.
++    clearResults();
++    mDiagnostics.globalError("this shader takes too much work to translate");
++    return false;
++}
++
+ bool TCompiler::initBuiltInSymbolTable(const ShBuiltInResources &resources)
+ {
+     if (resources.MaxDrawBuffers < 1)
+diff --git a/gfx/angle/checkout/src/compiler/translator/Compiler.h b/gfx/angle/checkout/src/compiler/translator/Compiler.h
+index 8a87d5e..8a0db6b 100644
+--- a/gfx/angle/checkout/src/compiler/translator/Compiler.h
++++ b/gfx/angle/checkout/src/compiler/translator/Compiler.h
+@@ -109,6 +109,7 @@ class TCompiler : public TShHandleBase
+ 
+     // Get results of the last compilation.
+     int getShaderVersion() const { return mShaderVersion; }
++    uint64_t getWork() const { return allocator.getWork(); }
+     TInfoSink &getInfoSink() { return mInfoSink; }
+ 
+     bool specifyEarlyFragmentTests() { return mEarlyFragmentTestsSpecified = true; }
+@@ -195,7 +196,8 @@ class TCompiler : public TShHandleBase
+ 
+     sh::GLenum getShaderType() const { return mShaderType; }
+ 
+-    // Validate the AST and produce errors if it is inconsistent.
++    // Validate the AST and produce errors if it is inconsistent. Every pass ends with this, so it is
++    // also where a translation ends that takes too much work.
+     bool validateAST(TIntermNode *root);
+     // Some transformations may need to temporarily disable validation until they are complete.  A
+     // set of disable/enable helpers are used for this purpose.
+@@ -290,6 +292,8 @@ class TCompiler : public TShHandleBase
+ 
+     // Check if shader version meets the requirement.
+     bool checkShaderVersion(TParseContext *parseContext);
++    // Always false.
++    bool refuseForWork();
+ 
+     // Does checks that need to be run after parsing is complete and returns true if they pass.
+     bool checkAndSimplifyAST(TIntermBlock *root,
+diff --git a/gfx/angle/checkout/src/compiler/translator/FunctionLookup.cpp b/gfx/angle/checkout/src/compiler/translator/FunctionLookup.cpp
+index 8b574e9..af8a00d 100644
+--- a/gfx/angle/checkout/src/compiler/translator/FunctionLookup.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/FunctionLookup.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "compiler/translator/FunctionLookup.h"
+ #include "compiler/translator/ImmutableStringBuilder.h"
++#include "compiler/translator/util.h"
+ 
+ namespace sh
+ {
+@@ -82,7 +83,10 @@ ImmutableString TFunctionLookup::GetMangledName(const char *functionName,
+ 
+     for (TIntermNode *argument : arguments)
+     {
+-        newName += argument->getAsTyped()->getType().getMangledName();
++        if (!AppendMangledTypeName(argument->getAsTyped()->getType(), arguments.size(), &newName))
++        {
++            break;
++        }
+     }
+     return ImmutableString(newName);
+ }
+diff --git a/gfx/angle/checkout/src/compiler/translator/InfoSink.cpp b/gfx/angle/checkout/src/compiler/translator/InfoSink.cpp
+index 0e67d73..1f4df8c 100644
+--- a/gfx/angle/checkout/src/compiler/translator/InfoSink.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/InfoSink.cpp
+@@ -6,13 +6,43 @@
+ 
+ #include "compiler/translator/InfoSink.h"
+ 
++#include <string.h>
++
+ #include "compiler/translator/ImmutableString.h"
++#include "compiler/translator/PoolAlloc.h"
+ #include "compiler/translator/Symbol.h"
+ #include "compiler/translator/Types.h"
+ 
+ namespace sh
+ {
+ 
++namespace
++{
++
++void CountText(size_t length)
++{
++    // There is none outside of a compile.
++    if (angle::PoolAllocator *allocator = GetGlobalPoolAllocator())
++    {
++        allocator->addWork(1 + length / 32);
++    }
++}
++
++}  // namespace
++
++void TInfoSinkBase::append(const TPersistString &str)
++{
++    CountText(str.length());
++    sink.append(str);
++}
++
++void TInfoSinkBase::append(const char *str)
++{
++    const size_t length = strlen(str);
++    CountText(length);
++    sink.append(str, length);
++}
++
+ void TInfoSinkBase::prefix(Severity severity)
+ {
+     switch (severity)
+@@ -31,7 +61,7 @@ void TInfoSinkBase::prefix(Severity severity)
+ 
+ TInfoSinkBase &TInfoSinkBase::operator<<(const ImmutableString &str)
+ {
+-    sink.append(str.data());
++    append(str.data());
+     return *this;
+ }
+ 
+diff --git a/gfx/angle/checkout/src/compiler/translator/InfoSink.h b/gfx/angle/checkout/src/compiler/translator/InfoSink.h
+index bf6df88..c427bba 100644
+--- a/gfx/angle/checkout/src/compiler/translator/InfoSink.h
++++ b/gfx/angle/checkout/src/compiler/translator/InfoSink.h
+@@ -44,29 +44,29 @@ class TInfoSinkBase
+     {
+         TPersistStringStream stream = sh::InitializeStream<TPersistStringStream>();
+         stream << t;
+-        sink.append(stream.str());
++        append(stream.str());
+         return *this;
+     }
+     // Override << operator for specific types. It is faster to append strings
+     // and characters directly to the sink.
+     TInfoSinkBase &operator<<(char c)
+     {
+-        sink.append(1, c);
++        append(TPersistString(1, c));
+         return *this;
+     }
+     TInfoSinkBase &operator<<(const char *str)
+     {
+-        sink.append(str);
++        append(str);
+         return *this;
+     }
+     TInfoSinkBase &operator<<(const TPersistString &str)
+     {
+-        sink.append(str);
++        append(str);
+         return *this;
+     }
+     TInfoSinkBase &operator<<(const TString &str)
+     {
+-        sink.append(str.c_str());
++        append(str.c_str());
+         return *this;
+     }
+     TInfoSinkBase &operator<<(const ImmutableString &str);
+@@ -93,14 +93,14 @@ class TInfoSinkBase
+             stream.precision(8);
+             stream << f;
+         }
+-        sink.append(stream.str());
++        append(stream.str());
+         return *this;
+     }
+     // Write boolean values as their names instead of integral value.
+     TInfoSinkBase &operator<<(bool b)
+     {
+         const char *str = b ? "true" : "false";
+-        sink.append(str);
++        append(str);
+         return *this;
+     }
+ 
+@@ -134,6 +134,10 @@ class TInfoSinkBase
+     }
+ 
+   private:
++    // Counts the text as work of the translation.
++    void append(const TPersistString &str);
++    void append(const char *str);
++
+     // The data in the info sink is either in human readable form (|sink|) or binary (|binarySink|).
+     TPersistString sink;
+     BinaryBlob binarySink;
 diff --git a/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp b/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp
-index c36dce9..d00e15d 100644
+index c36dce9..21cde4a 100644
 --- a/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp
 +++ b/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp
 @@ -550,6 +550,25 @@ bool TIntermAggregateBase::replaceChildNodeWithMultiple(TIntermNode *original,
@@ -53,7 +451,15 @@ index c36dce9..d00e15d 100644
  bool TIntermAggregateBase::insertChildNodes(TIntermSequence::size_type position,
                                              const TIntermSequence &insertions)
  {
-@@ -2177,7 +2196,11 @@ TIntermTyped *TIntermBinary::fold(TDiagnostics *diagnostics)
+@@ -811,6 +830,7 @@ bool TIntermAggregate::hasConstantValue() const
+     {
+         return false;
+     }
++    GetGlobalPoolAllocator()->addWork(mArguments.size() / 16);
+     for (TIntermNode *constructorArg : mArguments)
+     {
+         if (!constructorArg->getAsTyped()->hasConstantValue())
+@@ -2177,7 +2197,11 @@ TIntermTyped *TIntermBinary::fold(TDiagnostics *diagnostics)
      {
          case EOpComma:
          {
@@ -66,8 +472,26 @@ index c36dce9..d00e15d 100644
              {
                  return this;
              }
+@@ -2292,6 +2316,7 @@ const TConstantUnion *TIntermBinary::getConstantValue() const
+         ASSERT(mOp == EOpIndexDirectStruct);
+         const TFieldList &fields = mLeft->getType().getStruct()->fields();
+ 
++        GetGlobalPoolAllocator()->addWork(index / 4);
+         size_t previousFieldsSize = 0;
+         for (int i = 0; i < index; ++i)
+         {
+@@ -2452,6 +2477,9 @@ const TConstantUnion *TIntermConstantUnion::FoldBinary(TOperator op,
+         objectSize = rightType.getObjectSize();
+     }
+ 
++    // A comparison visits every component and allocates only one.
++    GetGlobalPoolAllocator()->addWork(objectSize / 8);
++
+     TConstantUnion *resultArray = nullptr;
+ 
+     switch (op)
 diff --git a/gfx/angle/checkout/src/compiler/translator/IntermNode.h b/gfx/angle/checkout/src/compiler/translator/IntermNode.h
-index 81b5fcc..22743c3 100644
+index 81b5fcc..09428c9 100644
 --- a/gfx/angle/checkout/src/compiler/translator/IntermNode.h
 +++ b/gfx/angle/checkout/src/compiler/translator/IntermNode.h
 @@ -20,6 +20,7 @@
@@ -78,7 +502,16 @@ index 81b5fcc..22743c3 100644
  
  #include "common/angleutils.h"
  #include "compiler/translator/Common.h"
-@@ -596,6 +597,9 @@ class TIntermAggregateBase
+@@ -512,6 +513,8 @@ class TIntermBinary : public TIntermOperator
+ 
+     bool hasSideEffects() const override
+     {
++        // Asked again for each expression around this one.
++        GetGlobalPoolAllocator()->addWork(1);
+         return isAssignment() || mLeft->hasSideEffects() || mRight->hasSideEffects();
+     }
+ 
+@@ -596,6 +599,9 @@ class TIntermAggregateBase
      virtual const TIntermSequence *getSequence() const = 0;
  
      bool replaceChildNodeWithMultiple(TIntermNode *original, const TIntermSequence &replacements);
@@ -88,8 +521,508 @@ index 81b5fcc..22743c3 100644
      bool insertChildNodes(TIntermSequence::size_type position, const TIntermSequence &insertions);
  
    protected:
+diff --git a/gfx/angle/checkout/src/compiler/translator/OutputGLSLBase.cpp b/gfx/angle/checkout/src/compiler/translator/OutputGLSLBase.cpp
+index 9536fe1..688d97e 100644
+--- a/gfx/angle/checkout/src/compiler/translator/OutputGLSLBase.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/OutputGLSLBase.cpp
+@@ -100,7 +100,10 @@ TOutputGLSLBase::TOutputGLSLBase(TCompiler *compiler,
+                                     compileOptions.pls.type ==
+                                         ShPixelLocalStorageType::FramebufferFetch),
+       mCompileOptions(compileOptions)
+-{}
++{
++    // The text is thrown away if the limit is exceeded.
++    stopAtWorkLimit();
++}
+ 
+ void TOutputGLSLBase::writeInvariantQualifier(const TType &type)
+ {
+diff --git a/gfx/angle/checkout/src/compiler/translator/ParseContext.cpp b/gfx/angle/checkout/src/compiler/translator/ParseContext.cpp
+index 0a2d8c1..36f9b02 100644
+--- a/gfx/angle/checkout/src/compiler/translator/ParseContext.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/ParseContext.cpp
+@@ -34,30 +34,16 @@ namespace
+ 
+ const int kWebGLMaxStructNesting = 4;
+ 
+-bool ContainsSampler(const TStructure *structType);
+-
+-bool ContainsSampler(const TType &type)
+-{
+-    if (IsSampler(type.getBasicType()))
+-    {
+-        return true;
+-    }
+-    if (type.getBasicType() == EbtStruct)
+-    {
+-        return ContainsSampler(type.getStruct());
+-    }
+-
+-    return false;
+-}
+-
+-bool ContainsSampler(const TStructure *structType)
++// Returns the number of fields if there is none with this name.
++unsigned int FindField(const TFieldList &fields, const ImmutableString &name)
+ {
+-    for (const auto &field : structType->fields())
++    unsigned int index = 0;
++    while (index < fields.size() && fields[index]->name() != name)
+     {
+-        if (ContainsSampler(*field->type()))
+-            return true;
++        ++index;
+     }
+-    return false;
++    GetGlobalPoolAllocator()->addWork(index * (16 + name.length()) / 64);
++    return index;
+ }
+ 
+ // Get a token from an image argument to use as an error message token.
+@@ -1087,7 +1073,7 @@ bool TParseContext::checkIsNotOpaqueType(const TSourceLoc &line,
+ {
+     if (pType.type == EbtStruct)
+     {
+-        if (ContainsSampler(pType.userDef))
++        if (pType.userDef->containsSamplers())
+         {
+             std::stringstream reasonStream = sh::InitializeStream<std::stringstream>();
+             reasonStream << reason << " (structure contains a sampler)";
+@@ -5034,7 +5020,7 @@ void TParseContext::exitStructDeclaration()
+     --mStructNestingLevel;
+ }
+ 
+-void TParseContext::checkIsBelowStructNestingLimit(const TSourceLoc &line, const TField &field)
++void TParseContext::checkIsBelowStructNestingLimit(const TSourceLoc &line, TField &field)
+ {
+     if (!sh::IsWebGLBasedSpec(mShaderSpec))
+     {
+@@ -5064,6 +5050,10 @@ void TParseContext::checkIsBelowStructNestingLimit(const TSourceLoc &line, const
+         reasonStream << " exceeds maximum allowed nesting level of " << kWebGLMaxStructNesting;
+         std::string reason = reasonStream.str();
+         error(line, reason.c_str(), field.name());
++
++        // Structs in structs in structs without a limit would need as much stack wherever a type is
++        // looked at. The compile has failed, so another type does no harm.
++        *field.type() = TType(EbtFloat, EbpUndefined, field.type()->getQualifier());
+         return;
+     }
+ }
+@@ -5328,17 +5318,8 @@ TIntermTyped *TParseContext::addFieldSelectionExpression(TIntermTyped *baseExpre
+         }
+         else
+         {
+-            bool fieldFound = false;
+-            unsigned int i;
+-            for (i = 0; i < fields.size(); ++i)
+-            {
+-                if (fields[i]->name() == fieldString)
+-                {
+-                    fieldFound = true;
+-                    break;
+-                }
+-            }
+-            if (fieldFound)
++            const unsigned int i = FindField(fields, fieldString);
++            if (i < fields.size())
+             {
+                 TIntermTyped *index = CreateIndexNode(i);
+                 index->setLine(fieldLocation);
+@@ -5364,17 +5345,8 @@ TIntermTyped *TParseContext::addFieldSelectionExpression(TIntermTyped *baseExpre
+         }
+         else
+         {
+-            bool fieldFound = false;
+-            unsigned int i;
+-            for (i = 0; i < fields.size(); ++i)
+-            {
+-                if (fields[i]->name() == fieldString)
+-                {
+-                    fieldFound = true;
+-                    break;
+-                }
+-            }
+-            if (fieldFound)
++            const unsigned int i = FindField(fields, fieldString);
++            if (i < fields.size())
+             {
+                 TIntermTyped *index = CreateIndexNode(i);
+                 index->setLine(fieldLocation);
+@@ -6124,27 +6096,21 @@ TDeclarator *TParseContext::parseStructArrayDeclarator(const ImmutableString &id
+     return new TDeclarator(identifier, arraySizes, loc);
+ }
+ 
+-void TParseContext::checkDoesNotHaveDuplicateFieldName(const TFieldList::const_iterator begin,
+-                                                       const TFieldList::const_iterator end,
++void TParseContext::checkDoesNotHaveDuplicateFieldName(const TFieldList *fields,
+                                                        const ImmutableString &name,
+                                                        const TSourceLoc &location)
+ {
+-    for (auto fieldIter = begin; fieldIter != end; ++fieldIter)
++    if (!mFieldNames[fields].insert(name).second)
+     {
+-        if ((*fieldIter)->name() == name)
+-        {
+-            error(location, "duplicate field name in structure", name);
+-        }
++        error(location, "duplicate field name in structure", name);
+     }
+ }
+ 
+ TFieldList *TParseContext::addStructFieldList(TFieldList *fields, const TSourceLoc &location)
+ {
+-    for (TFieldList::const_iterator fieldIter = fields->begin(); fieldIter != fields->end();
+-         ++fieldIter)
++    for (const TField *field : *fields)
+     {
+-        checkDoesNotHaveDuplicateFieldName(fields->begin(), fieldIter, (*fieldIter)->name(),
+-                                           location);
++        checkDoesNotHaveDuplicateFieldName(fields, field->name(), location);
+     }
+     return fields;
+ }
+@@ -6155,8 +6121,7 @@ TFieldList *TParseContext::combineStructFieldLists(TFieldList *processedFields,
+ {
+     for (TField *field : *newlyAddedFields)
+     {
+-        checkDoesNotHaveDuplicateFieldName(processedFields->begin(), processedFields->end(),
+-                                           field->name(), location);
++        checkDoesNotHaveDuplicateFieldName(processedFields, field->name(), location);
+         processedFields->push_back(field);
+     }
+     return processedFields;
+diff --git a/gfx/angle/checkout/src/compiler/translator/ParseContext.h b/gfx/angle/checkout/src/compiler/translator/ParseContext.h
+index 8b627be..cce1cb8 100644
+--- a/gfx/angle/checkout/src/compiler/translator/ParseContext.h
++++ b/gfx/angle/checkout/src/compiler/translator/ParseContext.h
+@@ -353,8 +353,7 @@ class TParseContext : angle::NonCopyable
+                                             const TSourceLoc &loc,
+                                             const TVector<unsigned int> *arraySizes);
+ 
+-    void checkDoesNotHaveDuplicateFieldName(const TFieldList::const_iterator begin,
+-                                            const TFieldList::const_iterator end,
++    void checkDoesNotHaveDuplicateFieldName(const TFieldList *fields,
+                                             const ImmutableString &name,
+                                             const TSourceLoc &location);
+     TFieldList *addStructFieldList(TFieldList *fields, const TSourceLoc &location);
+@@ -429,7 +428,7 @@ class TParseContext : angle::NonCopyable
+     void enterStructDeclaration(const TSourceLoc &line, const ImmutableString &identifier);
+     void exitStructDeclaration();
+ 
+-    void checkIsBelowStructNestingLimit(const TSourceLoc &line, const TField &field);
++    void checkIsBelowStructNestingLimit(const TSourceLoc &line, TField &field);
+ 
+     TIntermSwitch *addSwitch(TIntermTyped *init,
+                              TIntermBlock *statementList,
+@@ -811,6 +810,9 @@ class TParseContext : angle::NonCopyable
+ 
+     AdvancedBlendEquations mAdvancedBlendEquations;
+ 
++    // The names in each list of fields that was read so far.
++    TMap<const TFieldList *, TSet<ImmutableString>> mFieldNames;
++
+     // Track when we add new scope for func body in ESSL 1.00 spec
+     bool mFunctionBodyNewScope;
+ 
+diff --git a/gfx/angle/checkout/src/compiler/translator/ShaderLang.cpp b/gfx/angle/checkout/src/compiler/translator/ShaderLang.cpp
+index a187970..d882248 100644
+--- a/gfx/angle/checkout/src/compiler/translator/ShaderLang.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/ShaderLang.cpp
+@@ -355,6 +355,8 @@ void InitBuiltInResources(ShBuiltInResources *resources)
+     // the GPU registers anyway.
+     resources->MaxVariableSizeInBytes        = static_cast<size_t>(2) * 1024 * 1024 * 1024;
+     resources->MaxPrivateVariableSizeInBytes = static_cast<size_t>(1) * 1024 * 1024;
++
++    resources->MaxTranslationWork = 0;
+ }
+ 
+ //
+@@ -437,6 +439,13 @@ void ClearResults(const ShHandle handle)
+     compiler->clearResults();
+ }
+ 
++uint64_t GetTranslationWork(const ShHandle handle)
++{
++    TCompiler *compiler = GetCompilerFromHandle(handle);
++    ASSERT(compiler);
++    return compiler->getWork();
++}
++
+ int GetShaderVersion(const ShHandle handle)
+ {
+     TCompiler *compiler = GetCompilerFromHandle(handle);
+diff --git a/gfx/angle/checkout/src/compiler/translator/Symbol.cpp b/gfx/angle/checkout/src/compiler/translator/Symbol.cpp
+index dddf770..5cc86db 100644
+--- a/gfx/angle/checkout/src/compiler/translator/Symbol.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/Symbol.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "compiler/translator/ImmutableStringBuilder.h"
+ #include "compiler/translator/SymbolTable.h"
++#include "compiler/translator/util.h"
+ 
+ namespace sh
+ {
+@@ -230,7 +231,10 @@ ImmutableString TFunction::buildMangledName() const
+ 
+     for (size_t i = 0u; i < mParamCount; ++i)
+     {
+-        newName += mParameters[i]->getType().getMangledName();
++        if (!AppendMangledTypeName(mParameters[i]->getType(), mParamCount, &newName))
++        {
++            break;
++        }
+     }
+     return ImmutableString(newName);
+ }
+diff --git a/gfx/angle/checkout/src/compiler/translator/SymbolTable.cpp b/gfx/angle/checkout/src/compiler/translator/SymbolTable.cpp
+index 8424f47..3e4044b 100644
+--- a/gfx/angle/checkout/src/compiler/translator/SymbolTable.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/SymbolTable.cpp
+@@ -13,6 +13,8 @@
+ 
+ #include "compiler/translator/SymbolTable.h"
+ 
++#include <algorithm>
++
+ #include "angle_gl.h"
+ #include "compiler/translator/ImmutableString.h"
+ #include "compiler/translator/IntermNode.h"
+@@ -56,6 +58,12 @@ bool CheckExtension(uint32_t extensionIndex, const ShBuiltInResources &resources
+     const int *resourcePtr = reinterpret_cast<const int *>(&resources);
+     return resourcePtr[extensionIndex] > 0;
+ }
++
++// The work of looking for a name in some of the levels.
++void CountSearch(size_t levelCount, const ImmutableString &name)
++{
++    GetGlobalPoolAllocator()->addWork(levelCount * (16 + name.length()) / 64);
++}
+ }  // namespace
+ 
+ class TSymbolTable::TSymbolTableLevel
+@@ -71,9 +79,8 @@ class TSymbolTable::TSymbolTableLevel
+     TSymbol *find(const ImmutableString &name) const;
+ 
+   private:
+-    using tLevel        = TUnorderedMap<ImmutableString,
+-                                 TSymbol *,
+-                                 ImmutableString::FowlerNollVoHash<sizeof(size_t)>>;
++    // Ordered, not hashed: a source could choose names that all have the same hash.
++    using tLevel        = TMap<ImmutableString, TSymbol *>;
+     using tLevelPair    = const tLevel::value_type;
+     using tInsertResult = std::pair<tLevel::iterator, bool>;
+ 
+@@ -268,11 +275,13 @@ const TSymbol *TSymbolTable::findUserDefined(const ImmutableString &name) const
+         const TSymbol *symbol = mTable[userDefinedLevel]->find(name);
+         if (symbol)
+         {
++            CountSearch(mTable.size() - userDefinedLevel, name);
+             return symbol;
+         }
+         userDefinedLevel--;
+     }
+ 
++    CountSearch(mTable.size(), name);
+     return nullptr;
+ }
+ 
+@@ -280,12 +289,14 @@ TFunction *TSymbolTable::findUserDefinedFunction(const ImmutableString &name) co
+ {
+     // User-defined functions are always declared at the global level.
+     ASSERT(!mTable.empty());
++    CountSearch(1, name);
+     return static_cast<TFunction *>(mTable[0]->find(name));
+ }
+ 
+ const TSymbol *TSymbolTable::findGlobal(const ImmutableString &name) const
+ {
+     ASSERT(!mTable.empty());
++    CountSearch(1, name);
+     return mTable[0]->find(name);
+ }
+ 
+@@ -372,6 +383,7 @@ TPrecision TSymbolTable::getDefaultPrecision(TBasicType type) const
+         }
+         level--;
+     }
++    GetGlobalPoolAllocator()->addWork((mPrecisionStack.size() - std::max(level, 0)) / 8);
+     return prec;
+ }
+ 
+diff --git a/gfx/angle/checkout/src/compiler/translator/Types.cpp b/gfx/angle/checkout/src/compiler/translator/Types.cpp
+index c1d57fd..a2f2e4f 100644
+--- a/gfx/angle/checkout/src/compiler/translator/Types.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/Types.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <algorithm>
+ #include <climits>
++#include <cstring>
+ 
+ namespace sh
+ {
+@@ -796,51 +797,35 @@ void TType::createSamplerSymbols(const ImmutableString &namePrefix,
+ }
+ 
+ TFieldListCollection::TFieldListCollection(const TFieldList *fields)
+-    : mFields(fields), mObjectSize(0), mDeepestNesting(0)
++    : mFields(fields), mObjectSize(0), mDeepestNesting(0), mLocationCount(-1)
+ {}
+ 
+-bool TFieldListCollection::containsArrays() const
++const TFieldListCollection::Contents &TFieldListCollection::contents() const
+ {
+-    for (const auto *field : *mFields)
++    if (mContents.known)
+     {
+-        const TType *fieldType = field->type();
+-        if (fieldType->isArray() || fieldType->isStructureContainingArrays())
+-            return true;
++        return mContents;
+     }
+-    return false;
+-}
+ 
+-bool TFieldListCollection::containsMatrices() const
+-{
++    GetGlobalPoolAllocator()->addWork(mFields->size() / 8);
+     for (const auto *field : *mFields)
+     {
+         const TType *fieldType = field->type();
+-        if (fieldType->isMatrix() || fieldType->isStructureContainingMatrices())
+-            return true;
+-    }
+-    return false;
+-}
+-
+-bool TFieldListCollection::containsType(TBasicType type) const
+-{
+-    for (const auto *field : *mFields)
+-    {
+-        const TType *fieldType = field->type();
+-        if (fieldType->getBasicType() == type || fieldType->isStructureContainingType(type))
+-            return true;
+-    }
+-    return false;
+-}
+-
+-bool TFieldListCollection::containsSamplers() const
+-{
+-    for (const auto *field : *mFields)
+-    {
+-        const TType *fieldType = field->type();
+-        if (IsSampler(fieldType->getBasicType()) || fieldType->isStructureContainingSamplers())
+-            return true;
++        mContents.arrays |= fieldType->isArray();
++        mContents.matrices |= fieldType->isMatrix();
++        mContents.samplers |= IsSampler(fieldType->getBasicType());
++        mContents.types.set(fieldType->getBasicType());
++        if (fieldType->getStruct() != nullptr)
++        {
++            const Contents &inner = fieldType->getStruct()->contents();
++            mContents.arrays |= inner.arrays;
++            mContents.matrices |= inner.matrices;
++            mContents.samplers |= inner.samplers;
++            mContents.types |= inner.types;
++        }
+     }
+-    return false;
++    mContents.known = true;
++    return mContents;
+ }
+ 
+ TString TFieldListCollection::buildMangledFieldList() const
+@@ -848,7 +833,16 @@ TString TFieldListCollection::buildMangledFieldList() const
+     TString mangledName;
+     for (const auto *field : *mFields)
+     {
+-        mangledName += field->type()->getMangledName();
++        // Structs in structs multiply the length. The compile fails when the limit is exceeded, so
++        // the name does not have to be complete then.
++        const char *fieldName   = field->type()->getMangledName();
++        const size_t nameLength = strlen(fieldName);
++        GetGlobalPoolAllocator()->addWork(nameLength / 16);
++        if (GetGlobalPoolAllocator()->isWorkLimitExceeded())
++        {
++            break;
++        }
++        mangledName.append(fieldName, nameLength);
+     }
+     return mangledName;
+ }
+@@ -875,6 +869,13 @@ size_t TFieldListCollection::objectSize() const
+ }
+ 
+ int TFieldListCollection::getLocationCount() const
++{
++    if (mLocationCount < 0)
++        mLocationCount = calculateLocationCount();
++    return mLocationCount;
++}
++
++int TFieldListCollection::calculateLocationCount() const
+ {
+     int count = 0;
+     for (const TField *field : *mFields)
+diff --git a/gfx/angle/checkout/src/compiler/translator/Types.h b/gfx/angle/checkout/src/compiler/translator/Types.h
+index 623a3b3..77529b4 100644
+--- a/gfx/angle/checkout/src/compiler/translator/Types.h
++++ b/gfx/angle/checkout/src/compiler/translator/Types.h
+@@ -7,6 +7,8 @@
+ #ifndef COMPILER_TRANSLATOR_TYPES_H_
+ #define COMPILER_TRANSLATOR_TYPES_H_
+ 
++#include <bitset>
++
+ #include "common/angleutils.h"
+ #include "common/debug.h"
+ 
+@@ -59,10 +61,10 @@ class TFieldListCollection : angle::NonCopyable
+   public:
+     const TFieldList &fields() const { return *mFields; }
+ 
+-    bool containsArrays() const;
+-    bool containsMatrices() const;
+-    bool containsType(TBasicType t) const;
+-    bool containsSamplers() const;
++    bool containsArrays() const { return contents().arrays; }
++    bool containsMatrices() const { return contents().matrices; }
++    bool containsType(TBasicType t) const { return contents().types[t]; }
++    bool containsSamplers() const { return contents().samplers; }
+ 
+     size_t objectSize() const;
+     // How many locations the field list consumes as a uniform.
+@@ -76,12 +78,27 @@ class TFieldListCollection : angle::NonCopyable
+     const TFieldList *mFields;
+ 
+   private:
++    // What the fields contain, at any depth. Looked up once for each list, because the parser asks
++    // for it at each use of a variable.
++    struct Contents
++    {
++        bool known    = false;
++        bool arrays   = false;
++        bool matrices = false;
++        bool samplers = false;
++        std::bitset<EbtLast + 1> types;
++    };
++
++    const Contents &contents() const;
++    int calculateLocationCount() const;
+     size_t calculateObjectSize() const;
+     int calculateDeepestNesting() const;
+     TString buildMangledFieldList() const;
+ 
+     mutable size_t mObjectSize;
+     mutable int mDeepestNesting;
++    mutable int mLocationCount;
++    mutable Contents mContents;
+     mutable TString mMangledFieldList;
+ };
+ 
 diff --git a/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp b/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp
-index 5ad497a..4ffde49 100644
+index 5ad497a..932009f 100644
 --- a/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp
 +++ b/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp
 @@ -6,10 +6,17 @@
@@ -143,7 +1076,7 @@ index 5ad497a..4ffde49 100644
            mTotalPrivateVariablesSize(0)
      {
          ASSERT(diagnostics);
-@@ -64,21 +85,12 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
+@@ -64,21 +85,11 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
  
              const TType &variableType = asSymbol->getType();
  
@@ -163,13 +1096,12 @@ index 5ad497a..4ffde49 100644
 -            if (mLimits.MaxVariableSizeInBytes &&
 -                layoutEncoder.getCurrentOffset() > mLimits.MaxVariableSizeInBytes)
 +            const TypeSize typeSize = getTypeSize(variableType);
-+            const size_t variableSize =
-+                ValueOrMax(typeSize.components * BlockLayoutEncoder::kBytesPerComponent);
++            const size_t variableSize = getSizeInBytes(typeSize);
 +            if (mLimits.MaxVariableSizeInBytes && variableSize > mLimits.MaxVariableSizeInBytes)
              {
                  error(asSymbol->getLine(),
                        "Size of declared variable exceeds implementation-defined limit",
-@@ -91,14 +103,24 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
+@@ -91,20 +102,50 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
                                     variableType.getQualifier() == EvqConst;
              if (isPrivate)
              {
@@ -196,7 +1128,33 @@ index 5ad497a..4ffde49 100644
              }
          }
  
-@@ -116,129 +138,131 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
+         return true;
+     }
+ 
++    // A parameter is a variable of its function. An |out| parameter is written member by member.
++    void visitFunctionPrototype(TIntermFunctionPrototype *node) override
++    {
++        const TFunction *function = node->getFunction();
++        for (size_t paramIndex = 0; paramIndex < function->getParamCount(); ++paramIndex)
++        {
++            const size_t paramSize =
++                getSizeInBytes(getTypeSize(function->getParam(paramIndex)->getType()));
++            if ((mLimits.MaxVariableSizeInBytes && paramSize > mLimits.MaxVariableSizeInBytes) ||
++                (mLimits.MaxPrivateVariableSizeInBytes &&
++                 paramSize > mLimits.MaxPrivateVariableSizeInBytes))
++            {
++                error(node->getLine(),
++                      "Size of function parameter exceeds implementation-defined limit",
++                      function->name());
++                return;
++            }
++        }
++    }
++
+     void validateTotalPrivateVariableSize()
+     {
+         if (mTotalPrivateVariablesSize > mLimits.MaxPrivateVariableSizeInBytes)
+@@ -116,129 +157,136 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
          }
      }
  
@@ -213,22 +1171,11 @@ index 5ad497a..4ffde49 100644
 +    }
 +
    private:
+-    void error(TSourceLoc loc, const char *reason, const ImmutableString &token)
 +    static size_t ValueOrMax(const CheckedSize &size)
-+    {
-+        return size.ValueOrDefault(std::numeric_limits<size_t>::max());
-+    }
-+
-+    static CheckedSize Align(CheckedSize size, size_t alignment)
-+    {
-+        size += alignment - 1;
-+        size /= alignment;
-+        size *= alignment;
-+        return size;
-+    }
-+
-     void error(TSourceLoc loc, const char *reason, const ImmutableString &token)
      {
-         mDiagnostics->error(loc, reason, token.data());
+-        mDiagnostics->error(loc, reason, token.data());
++        return size.ValueOrDefault(std::numeric_limits<size_t>::max());
      }
  
 -    void setFieldOrVariableProperties(const TType &type,
@@ -236,32 +1183,45 @@ index 5ad497a..4ffde49 100644
 -                                      bool isShaderIOBlock,
 -                                      bool isPatch,
 -                                      ShaderVariable *variableOut) const
-+    // Looks at the type only, not at each element of an array: the time does not depend on the
-+    // sizes of the arrays.
-+    TypeSize getTypeSize(const TType &type)
++    static size_t getSizeInBytes(const TypeSize &size)
      {
 -        ASSERT(variableOut);
-+        constexpr size_t kRegister = BlockLayoutEncoder::kComponentsPerRegister;
++        return ValueOrMax(size.components * BlockLayoutEncoder::kBytesPerComponent);
++    }
  
 -        variableOut->staticUse       = staticUse;
 -        variableOut->isShaderIOBlock = isShaderIOBlock;
 -        variableOut->isPatch         = isPatch;
--
++    static CheckedSize Align(CheckedSize size, size_t alignment)
++    {
++        size += alignment - 1;
++        size /= alignment;
++        size *= alignment;
++        return size;
++    }
+ 
 -        const TStructure *structure           = type.getStruct();
 -        const TInterfaceBlock *interfaceBlock = type.getInterfaceBlock();
 -        if (structure)
-+        TypeSize size;
-+        if (type.getStruct() != nullptr)
-         {
+-        {
 -            // Structures use a NONE type that isn't exposed outside ANGLE.
 -            variableOut->type = GL_NONE;
 -            if (structure->symbolType() != SymbolType::Empty)
 -            {
 -                variableOut->structOrBlockName = structure->name().data();
 -            }
--
++    void error(TSourceLoc loc, const char *reason, const ImmutableString &token)
++    {
++        mDiagnostics->error(loc, reason, token.data());
++    }
+ 
 -            const TFieldList &fields = structure->fields();
--
++    // Looks at the type only, not at each element of an array: the time does not depend on the
++    // sizes of the arrays.
++    TypeSize getTypeSize(const TType &type)
++    {
++        constexpr size_t kRegister = BlockLayoutEncoder::kComponentsPerRegister;
+ 
 -            for (const TField *field : fields)
 -            {
 -                // Regardless of the variable type (uniform, in/out etc.) its fields are always
@@ -271,6 +1231,9 @@ index 5ad497a..4ffde49 100644
 -                                   isPatch, &fieldVariable);
 -                variableOut->fields.push_back(fieldVariable);
 -            }
++        TypeSize size;
++        if (type.getStruct() != nullptr)
++        {
 +            size = getSizeOfFields(type.getStruct());
          }
 -        else if (interfaceBlock && isShaderIOBlock)
@@ -431,8 +1394,89 @@ index 4192518..9bc31e4 100644
  
  }  // namespace sh
  
+diff --git a/gfx/angle/checkout/src/compiler/translator/glslang_lex_autogen.cpp b/gfx/angle/checkout/src/compiler/translator/glslang_lex_autogen.cpp
+index c806fd8..841c72c 100644
+--- a/gfx/angle/checkout/src/compiler/translator/glslang_lex_autogen.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/glslang_lex_autogen.cpp
+@@ -3803,9 +3803,15 @@ void yyfree(void *ptr, yyscan_t yyscanner)
+ 
+ yy_size_t string_input(char *buf, yy_size_t max_size, yyscan_t yyscanner)
+ {
++    // The source ends here if what was read of it took too much work.
++    if (GetGlobalPoolAllocator()->isWorkLimitExceeded())
++        return 0;
++
+     angle::pp::Token token;
+     yyget_extra(yyscanner)->getPreprocessor().lex(&token);
+     yy_size_t len = token.type == angle::pp::Token::LAST ? 0 : token.text.size();
++    // A macro can repeat a long token many times.
++    GetGlobalPoolAllocator()->addWork(len / 16);
+     if (len < max_size)
+         memcpy(buf, token.text.c_str(), len);
+     yyset_column(token.location.file, yyscanner);
+diff --git a/gfx/angle/checkout/src/compiler/translator/tree_ops/ClampIndirectIndices.cpp b/gfx/angle/checkout/src/compiler/translator/tree_ops/ClampIndirectIndices.cpp
+index bd1997a..a1800ab 100644
+--- a/gfx/angle/checkout/src/compiler/translator/tree_ops/ClampIndirectIndices.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/tree_ops/ClampIndirectIndices.cpp
+@@ -38,10 +38,12 @@ class ClampIndirectIndicesTraverser : public TIntermTraverser
+         }
+ 
+         // Apply the transformation to the left and right nodes
+-        bool valid = ClampIndirectIndices(mCompiler, node->getLeft(), mSymbolTable);
+-        ASSERT(valid);
+-        valid = ClampIndirectIndices(mCompiler, node->getRight(), mSymbolTable);
+-        ASSERT(valid);
++        if (!ClampIndirectIndices(mCompiler, node->getLeft(), mSymbolTable) ||
++            !ClampIndirectIndices(mCompiler, node->getRight(), mSymbolTable))
++        {
++            // The update of the whole tree fails for the same reason.
++            return false;
++        }
+ 
+         // Generate clamp(right, 0, N), where N is the size of the array being indexed minus 1.  If
+         // the array is runtime-sized, the length() method is called on it.
+diff --git a/gfx/angle/checkout/src/compiler/translator/tree_ops/InitializeVariables.cpp b/gfx/angle/checkout/src/compiler/translator/tree_ops/InitializeVariables.cpp
+index 0bac4ac..c5ab3b3 100644
+--- a/gfx/angle/checkout/src/compiler/translator/tree_ops/InitializeVariables.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/tree_ops/InitializeVariables.cpp
+@@ -189,6 +189,12 @@ void InsertInitCode(TCompiler *compiler,
+ {
+     for (const ShaderVariable &var : variables)
+     {
++        // validateAST() ends the translation afterwards.
++        if (GetGlobalPoolAllocator()->isWorkLimitExceeded())
++        {
++            return;
++        }
++
+         // Note that tempVariableName will reference a short-lived char array here - that's fine
+         // since we're only using it to find symbols.
+         ImmutableString tempVariableName(var.name.c_str(), var.name.length());
+@@ -258,7 +264,9 @@ class InitializeLocalsTraverser : public TIntermTraverser
+           mShaderVersion(shaderVersion),
+           mCanUseLoopsToInitialize(canUseLoopsToInitialize),
+           mHighPrecisionSupported(highPrecisionSupported)
+-    {}
++    {
++        stopAtWorkLimit();
++    }
+ 
+   protected:
+     bool visitDeclaration(Visit visit, TIntermDeclaration *node) override
+@@ -322,6 +330,11 @@ class InitializeLocalsTraverser : public TIntermTraverser
+             const TVariable *paramVariable = function->getParam(paramIndex);
+             const TType &paramType         = paramVariable->getType();
+ 
++            if (isStopped())
++            {
++                break;
++            }
++
+             if (paramType.getQualifier() != EvqParamOut)
+             {
+                 continue;
 diff --git a/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp b/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp
-index c4bbe1f..8e185ce 100644
+index c4bbe1f..caef59b 100644
 --- a/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp
 +++ b/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp
 @@ -6,6 +6,9 @@
@@ -445,7 +1489,74 @@ index c4bbe1f..8e185ce 100644
  #include "compiler/translator/Compiler.h"
  #include "compiler/translator/InfoSink.h"
  #include "compiler/translator/SymbolTable.h"
-@@ -572,13 +575,36 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
+@@ -67,18 +70,24 @@ void TIntermNode::traverse(TIntermTraverser *it)
+ void TIntermSymbol::traverse(TIntermTraverser *it)
+ {
+     TIntermTraverser::ScopedNodeInTraversalPath addToPath(it, this);
++    if (it->isStopped())
++        return;
+     it->visitSymbol(this);
+ }
+ 
+ void TIntermConstantUnion::traverse(TIntermTraverser *it)
+ {
+     TIntermTraverser::ScopedNodeInTraversalPath addToPath(it, this);
++    if (it->isStopped())
++        return;
+     it->visitConstantUnion(this);
+ }
+ 
+ void TIntermFunctionPrototype::traverse(TIntermTraverser *it)
+ {
+     TIntermTraverser::ScopedNodeInTraversalPath addToPath(it, this);
++    if (it->isStopped())
++        return;
+     it->visitFunctionPrototype(this);
+ }
+ 
+@@ -222,8 +231,11 @@ TIntermTraverser::TIntermTraverser(bool preVisit,
+       mMaxAllowedDepth(std::numeric_limits<int>::max()),
+       mInGlobalScope(true),
+       mSymbolTable(symbolTable),
+-      mCurrentChildIndex(0)
++      mCurrentChildIndex(0),
++      mAllocator(GetGlobalPoolAllocator()),
++      mStopsAtWorkLimit(false)
+ {
++    ASSERT(mAllocator);
+     // Only enabling inVisit is not supported.
+     ASSERT(!(inVisit && !preVisit && !postVisit));
+ }
+@@ -521,6 +533,12 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
+         // The std::stable_sort call above will automatically guarantee this.
+         const NodeInsertMultipleEntry &insertion = mInsertions[mInsertions.size() - ii - 1];
+         ASSERT(insertion.parent);
++        // Each insertion moves the later children.
++        mAllocator->addWork(insertion.parent->getChildCount() / 256);
++        if (mAllocator->isWorkLimitExceeded())
++        {
++            return false;
++        }
+         if (!insertion.insertionsAfter.empty())
+         {
+             bool inserted = insertion.parent->insertChildNodes(insertion.position + 1,
+@@ -538,6 +556,15 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
+     {
+         const NodeUpdateEntry &replacement = mReplacements[ii];
+         ASSERT(replacement.parent);
++
++        // The searches below: among the children of the parent, and among the later entries.
++        mAllocator->addWork((replacement.parent->getChildCount() + mReplacements.size() - ii) / 32);
++        if (mAllocator->isWorkLimitExceeded())
++        {
++            // The tree is only half updated, but nobody reads it after this.
++            return false;
++        }
++
+         bool replaced =
+             replacement.parent->replaceChildNode(replacement.original, replacement.replacement);
+         ASSERT(replaced);
+@@ -572,13 +599,36 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
              }
          }
      }
@@ -488,3 +1599,103 @@ index c4bbe1f..8e185ce 100644
      }
  
      clearReplacementQueue();
+diff --git a/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.h b/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.h
+index 3a48556..cc71a86 100644
+--- a/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.h
++++ b/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.h
+@@ -99,12 +99,19 @@ class TIntermTraverser : angle::NonCopyable
+   protected:
+     void setMaxAllowedDepth(int depth);
+ 
++    // Visit no further node once the translation has taken too much work. Only for a traverser that
++    // may miss nodes: what it found is not complete then. A pass without this ends as always, and
++    // validateAST() ends the translation after it.
++    void stopAtWorkLimit() { mStopsAtWorkLimit = true; }
++    bool isStopped() const { return mStopsAtWorkLimit && mAllocator->isWorkLimitExceeded(); }
++
+     // Should only be called from traverse*() functions
+     bool incrementDepth(TIntermNode *current)
+     {
+         mMaxDepth = std::max(mMaxDepth, static_cast<int>(mPath.size()));
+         mPath.push_back(current);
+-        return mMaxDepth < mMaxAllowedDepth;
++        mAllocator->addWork(1);
++        return mMaxDepth < mMaxAllowedDepth && !isStopped();
+     }
+ 
+     // Should only be called from traverse*() functions
+@@ -331,6 +338,10 @@ class TIntermTraverser : angle::NonCopyable
+     // The current child of parent being traversed.
+     size_t mCurrentChildIndex;
+ 
++    // Counts the visited nodes.
++    angle::PoolAllocator *mAllocator;
++    bool mStopsAtWorkLimit;
++
+     // All the code blocks from the root to the current node's parent during traversal.
+     std::vector<ParentBlock> mParentBlockStack;
+ };
+diff --git a/gfx/angle/checkout/src/compiler/translator/util.cpp b/gfx/angle/checkout/src/compiler/translator/util.cpp
+index f1dd8c2..987162b 100644
+--- a/gfx/angle/checkout/src/compiler/translator/util.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/util.cpp
+@@ -6,7 +6,9 @@
+ 
+ #include "compiler/translator/util.h"
+ 
++#include <cstring>
+ #include <limits>
++#include <string>
+ 
+ #include "common/utilities.h"
+ #include "compiler/preprocessor/numeric_lex.h"
+@@ -1007,6 +1009,25 @@ bool IsRedeclarableBuiltIn(const ImmutableString &name)
+            name == "gl_PerVertex" || name == "gl_Position" || name == "gl_PointSize";
+ }
+ 
++bool AppendMangledTypeName(const TType &type, size_t paramCount, std::string *name)
++{
++    // Longer than the name of any built-in function: a pass that calls one always finds it.
++    constexpr size_t kLongName = 2048;
++
++    const char *typeName    = type.getMangledName();
++    const size_t nameLength = strlen(typeName);
++    GetGlobalPoolAllocator()->addWork(nameLength / 16);
++    if (name->size() + nameLength > kLongName && GetGlobalPoolAllocator()->isWorkLimitExceeded())
++    {
++        name->resize(name->find('(') + 1);
++        *name += '?';
++        *name += std::to_string(paramCount);
++        return false;
++    }
++    name->append(typeName, nameLength);
++    return true;
++}
++
+ size_t FindFieldIndex(const TFieldList &fieldList, const char *fieldName)
+ {
+     for (size_t fieldIndex = 0; fieldIndex < fieldList.size(); ++fieldIndex)
+diff --git a/gfx/angle/checkout/src/compiler/translator/util.h b/gfx/angle/checkout/src/compiler/translator/util.h
+index 7d7a929..45baed8 100644
+--- a/gfx/angle/checkout/src/compiler/translator/util.h
++++ b/gfx/angle/checkout/src/compiler/translator/util.h
+@@ -8,6 +8,7 @@
+ #define COMPILER_TRANSLATOR_UTIL_H_
+ 
+ #include <stack>
++#include <string>
+ 
+ #include <GLSLANG/ShaderLang.h>
+ #include "angle_gl.h"
+@@ -102,6 +103,11 @@ bool IsPrecisionApplicableToType(TBasicType type);
+ // Whether this is the name of a built-in that can be redeclared by the shader.
+ bool IsRedeclarableBuiltIn(const ImmutableString &name);
+ 
++// Adds the type of one of |paramCount| parameters to the mangled name of a function, which ends with
++// '('. Returns false if a long name would exceed the limit for the work. The name is short then, no
++// type has it, and only a function with as many parameters can have the same one.
++bool AppendMangledTypeName(const TType &type, size_t paramCount, std::string *name);
++
+ size_t FindFieldIndex(const TFieldList &fieldList, const char *fieldName);
+ }  // namespace sh
+ 

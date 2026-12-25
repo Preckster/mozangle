@@ -13,6 +13,8 @@
 
 #include "compiler/translator/SymbolTable.h"
 
+#include <algorithm>
+
 #include "angle_gl.h"
 #include "compiler/translator/ImmutableString.h"
 #include "compiler/translator/IntermNode.h"
@@ -56,6 +58,12 @@ bool CheckExtension(uint32_t extensionIndex, const ShBuiltInResources &resources
     const int *resourcePtr = reinterpret_cast<const int *>(&resources);
     return resourcePtr[extensionIndex] > 0;
 }
+
+// The work of looking for a name in some of the levels.
+void CountSearch(size_t levelCount, const ImmutableString &name)
+{
+    GetGlobalPoolAllocator()->addWork(levelCount * (16 + name.length()) / 64);
+}
 }  // namespace
 
 class TSymbolTable::TSymbolTableLevel
@@ -71,9 +79,8 @@ class TSymbolTable::TSymbolTableLevel
     TSymbol *find(const ImmutableString &name) const;
 
   private:
-    using tLevel        = TUnorderedMap<ImmutableString,
-                                 TSymbol *,
-                                 ImmutableString::FowlerNollVoHash<sizeof(size_t)>>;
+    // Ordered, not hashed: a source could choose names that all have the same hash.
+    using tLevel        = TMap<ImmutableString, TSymbol *>;
     using tLevelPair    = const tLevel::value_type;
     using tInsertResult = std::pair<tLevel::iterator, bool>;
 
@@ -268,11 +275,13 @@ const TSymbol *TSymbolTable::findUserDefined(const ImmutableString &name) const
         const TSymbol *symbol = mTable[userDefinedLevel]->find(name);
         if (symbol)
         {
+            CountSearch(mTable.size() - userDefinedLevel, name);
             return symbol;
         }
         userDefinedLevel--;
     }
 
+    CountSearch(mTable.size(), name);
     return nullptr;
 }
 
@@ -280,12 +289,14 @@ TFunction *TSymbolTable::findUserDefinedFunction(const ImmutableString &name) co
 {
     // User-defined functions are always declared at the global level.
     ASSERT(!mTable.empty());
+    CountSearch(1, name);
     return static_cast<TFunction *>(mTable[0]->find(name));
 }
 
 const TSymbol *TSymbolTable::findGlobal(const ImmutableString &name) const
 {
     ASSERT(!mTable.empty());
+    CountSearch(1, name);
     return mTable[0]->find(name);
 }
 
@@ -372,6 +383,7 @@ TPrecision TSymbolTable::getDefaultPrecision(TBasicType type) const
         }
         level--;
     }
+    GetGlobalPoolAllocator()->addWork((mPrecisionStack.size() - std::max(level, 0)) / 8);
     return prec;
 }
 

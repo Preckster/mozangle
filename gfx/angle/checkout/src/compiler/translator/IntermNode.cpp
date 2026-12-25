@@ -830,6 +830,7 @@ bool TIntermAggregate::hasConstantValue() const
     {
         return false;
     }
+    GetGlobalPoolAllocator()->addWork(mArguments.size() / 16);
     for (TIntermNode *constructorArg : mArguments)
     {
         if (!constructorArg->getAsTyped()->hasConstantValue())
@@ -2315,6 +2316,7 @@ const TConstantUnion *TIntermBinary::getConstantValue() const
         ASSERT(mOp == EOpIndexDirectStruct);
         const TFieldList &fields = mLeft->getType().getStruct()->fields();
 
+        GetGlobalPoolAllocator()->addWork(index / 4);
         size_t previousFieldsSize = 0;
         for (int i = 0; i < index; ++i)
         {
@@ -2474,6 +2476,9 @@ const TConstantUnion *TIntermConstantUnion::FoldBinary(TOperator op,
         leftArray  = Vectorize(*leftArray, rightType.getObjectSize());
         objectSize = rightType.getObjectSize();
     }
+
+    // A comparison visits every component and allocates only one.
+    GetGlobalPoolAllocator()->addWork(objectSize / 8);
 
     TConstantUnion *resultArray = nullptr;
 

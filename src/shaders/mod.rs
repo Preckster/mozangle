@@ -232,6 +232,12 @@ impl ShaderValidator {
         }
     }
 
+    /// The steps that the last compile took, the same each time for the same source and options.
+    /// `BuiltInResources::MaxTranslationWork` limits them.
+    pub fn translation_work(&self) -> u64 {
+        unsafe { GLSLangGetTranslationWork(self.handle) }
+    }
+
     pub fn compile_and_translate(&self, strings: &[&str]) -> Result<String, &'static str> {
         let options = CompileOptions::mozangle();
         self.compile(strings, options)?;

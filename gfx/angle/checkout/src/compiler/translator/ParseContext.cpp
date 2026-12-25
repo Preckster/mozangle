@@ -34,30 +34,16 @@ namespace
 
 const int kWebGLMaxStructNesting = 4;
 
-bool ContainsSampler(const TStructure *structType);
-
-bool ContainsSampler(const TType &type)
+// Returns the number of fields if there is none with this name.
+unsigned int FindField(const TFieldList &fields, const ImmutableString &name)
 {
-    if (IsSampler(type.getBasicType()))
+    unsigned int index = 0;
+    while (index < fields.size() && fields[index]->name() != name)
     {
-        return true;
+        ++index;
     }
-    if (type.getBasicType() == EbtStruct)
-    {
-        return ContainsSampler(type.getStruct());
-    }
-
-    return false;
-}
-
-bool ContainsSampler(const TStructure *structType)
-{
-    for (const auto &field : structType->fields())
-    {
-        if (ContainsSampler(*field->type()))
-            return true;
-    }
-    return false;
+    GetGlobalPoolAllocator()->addWork(index * (16 + name.length()) / 64);
+    return index;
 }
 
 // Get a token from an image argument to use as an error message token.
@@ -1087,7 +1073,7 @@ bool TParseContext::checkIsNotOpaqueType(const TSourceLoc &line,
 {
     if (pType.type == EbtStruct)
     {
-        if (ContainsSampler(pType.userDef))
+        if (pType.userDef->containsSamplers())
         {
             std::stringstream reasonStream = sh::InitializeStream<std::stringstream>();
             reasonStream << reason << " (structure contains a sampler)";
@@ -5034,7 +5020,7 @@ void TParseContext::exitStructDeclaration()
     --mStructNestingLevel;
 }
 
-void TParseContext::checkIsBelowStructNestingLimit(const TSourceLoc &line, const TField &field)
+void TParseContext::checkIsBelowStructNestingLimit(const TSourceLoc &line, TField &field)
 {
     if (!sh::IsWebGLBasedSpec(mShaderSpec))
     {
@@ -5064,6 +5050,10 @@ void TParseContext::checkIsBelowStructNestingLimit(const TSourceLoc &line, const
         reasonStream << " exceeds maximum allowed nesting level of " << kWebGLMaxStructNesting;
         std::string reason = reasonStream.str();
         error(line, reason.c_str(), field.name());
+
+        // Structs in structs in structs without a limit would need as much stack wherever a type is
+        // looked at. The compile has failed, so another type does no harm.
+        *field.type() = TType(EbtFloat, EbpUndefined, field.type()->getQualifier());
         return;
     }
 }
@@ -5328,17 +5318,8 @@ TIntermTyped *TParseContext::addFieldSelectionExpression(TIntermTyped *baseExpre
         }
         else
         {
-            bool fieldFound = false;
-            unsigned int i;
-            for (i = 0; i < fields.size(); ++i)
-            {
-                if (fields[i]->name() == fieldString)
-                {
-                    fieldFound = true;
-                    break;
-                }
-            }
-            if (fieldFound)
+            const unsigned int i = FindField(fields, fieldString);
+            if (i < fields.size())
             {
                 TIntermTyped *index = CreateIndexNode(i);
                 index->setLine(fieldLocation);
@@ -5364,17 +5345,8 @@ TIntermTyped *TParseContext::addFieldSelectionExpression(TIntermTyped *baseExpre
         }
         else
         {
-            bool fieldFound = false;
-            unsigned int i;
-            for (i = 0; i < fields.size(); ++i)
-            {
-                if (fields[i]->name() == fieldString)
-                {
-                    fieldFound = true;
-                    break;
-                }
-            }
-            if (fieldFound)
+            const unsigned int i = FindField(fields, fieldString);
+            if (i < fields.size())
             {
                 TIntermTyped *index = CreateIndexNode(i);
                 index->setLine(fieldLocation);
@@ -6124,27 +6096,21 @@ TDeclarator *TParseContext::parseStructArrayDeclarator(const ImmutableString &id
     return new TDeclarator(identifier, arraySizes, loc);
 }
 
-void TParseContext::checkDoesNotHaveDuplicateFieldName(const TFieldList::const_iterator begin,
-                                                       const TFieldList::const_iterator end,
+void TParseContext::checkDoesNotHaveDuplicateFieldName(const TFieldList *fields,
                                                        const ImmutableString &name,
                                                        const TSourceLoc &location)
 {
-    for (auto fieldIter = begin; fieldIter != end; ++fieldIter)
+    if (!mFieldNames[fields].insert(name).second)
     {
-        if ((*fieldIter)->name() == name)
-        {
-            error(location, "duplicate field name in structure", name);
-        }
+        error(location, "duplicate field name in structure", name);
     }
 }
 
 TFieldList *TParseContext::addStructFieldList(TFieldList *fields, const TSourceLoc &location)
 {
-    for (TFieldList::const_iterator fieldIter = fields->begin(); fieldIter != fields->end();
-         ++fieldIter)
+    for (const TField *field : *fields)
     {
-        checkDoesNotHaveDuplicateFieldName(fields->begin(), fieldIter, (*fieldIter)->name(),
-                                           location);
+        checkDoesNotHaveDuplicateFieldName(fields, field->name(), location);
     }
     return fields;
 }
@@ -6155,8 +6121,7 @@ TFieldList *TParseContext::combineStructFieldLists(TFieldList *processedFields,
 {
     for (TField *field : *newlyAddedFields)
     {
-        checkDoesNotHaveDuplicateFieldName(processedFields->begin(), processedFields->end(),
-                                           field->name(), location);
+        checkDoesNotHaveDuplicateFieldName(processedFields, field->name(), location);
         processedFields->push_back(field);
     }
     return processedFields;

@@ -6,12 +6,42 @@
 
 #include "compiler/translator/InfoSink.h"
 
+#include <string.h>
+
 #include "compiler/translator/ImmutableString.h"
+#include "compiler/translator/PoolAlloc.h"
 #include "compiler/translator/Symbol.h"
 #include "compiler/translator/Types.h"
 
 namespace sh
 {
+
+namespace
+{
+
+void CountText(size_t length)
+{
+    // There is none outside of a compile.
+    if (angle::PoolAllocator *allocator = GetGlobalPoolAllocator())
+    {
+        allocator->addWork(1 + length / 32);
+    }
+}
+
+}  // namespace
+
+void TInfoSinkBase::append(const TPersistString &str)
+{
+    CountText(str.length());
+    sink.append(str);
+}
+
+void TInfoSinkBase::append(const char *str)
+{
+    const size_t length = strlen(str);
+    CountText(length);
+    sink.append(str, length);
+}
 
 void TInfoSinkBase::prefix(Severity severity)
 {
@@ -31,7 +61,7 @@ void TInfoSinkBase::prefix(Severity severity)
 
 TInfoSinkBase &TInfoSinkBase::operator<<(const ImmutableString &str)
 {
-    sink.append(str.data());
+    append(str.data());
     return *this;
 }
 

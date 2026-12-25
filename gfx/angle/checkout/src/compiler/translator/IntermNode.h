@@ -513,6 +513,8 @@ class TIntermBinary : public TIntermOperator
 
     bool hasSideEffects() const override
     {
+        // Asked again for each expression around this one.
+        GetGlobalPoolAllocator()->addWork(1);
         return isAssignment() || mLeft->hasSideEffects() || mRight->hasSideEffects();
     }
 

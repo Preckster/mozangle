@@ -12,6 +12,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -107,6 +108,13 @@ class TMap : public std::map<K, D, CMP, pool_allocator<std::pair<const K, D>>>
     TMap(const tAllocator &a)
         : std::map<K, D, CMP, tAllocator>(std::map<K, D, CMP, tAllocator>::key_compare(), a)
     {}
+};
+
+template <class K, class CMP = std::less<K>>
+class TSet : public std::set<K, CMP, pool_allocator<K>>
+{
+  public:
+    POOL_ALLOCATOR_NEW_DELETE
 };
 
 // Basic implementation of C++20's span for use with pool-allocated containers (TVector) or static
