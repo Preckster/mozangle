@@ -550,6 +550,25 @@ bool TIntermAggregateBase::replaceChildNodeWithMultiple(TIntermNode *original,
     return false;
 }
 
+void TIntermAggregateBase::replaceChildNodesWithMultiple(
+    std::unordered_map<TIntermNode *, const TIntermSequence *> *replacements)
+{
+    TIntermSequence replaced;
+    replaced.reserve(getSequence()->size() + replacements->size());
+    for (TIntermNode *child : *getSequence())
+    {
+        const auto replacement = replacements->find(child);
+        if (replacement == replacements->end())
+        {
+            replaced.push_back(child);
+            continue;
+        }
+        replaced.insert(replaced.end(), replacement->second->begin(), replacement->second->end());
+        replacements->erase(replacement);
+    }
+    *getSequence() = std::move(replaced);
+}
+
 bool TIntermAggregateBase::insertChildNodes(TIntermSequence::size_type position,
                                             const TIntermSequence &insertions)
 {
@@ -2177,7 +2196,11 @@ TIntermTyped *TIntermBinary::fold(TDiagnostics *diagnostics)
     {
         case EOpComma:
         {
-            if (mLeft->hasSideEffects())
+            // A comma expression on the left was folded before this one, and is only still there
+            // because of its side effects. Asking it again would visit the whole chain each time.
+            const TIntermBinary *leftBinary = mLeft->getAsBinaryNode();
+            if ((leftBinary != nullptr && leftBinary->getOp() == EOpComma) ||
+                mLeft->hasSideEffects())
             {
                 return this;
             }

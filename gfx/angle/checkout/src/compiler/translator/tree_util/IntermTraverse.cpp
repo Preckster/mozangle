@@ -6,6 +6,9 @@
 
 #include "compiler/translator/tree_util/IntermTraverse.h"
 
+#include <functional>
+#include <unordered_map>
+
 #include "compiler/translator/Compiler.h"
 #include "compiler/translator/InfoSink.h"
 #include "compiler/translator/SymbolTable.h"
@@ -572,13 +575,36 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
             }
         }
     }
-    for (size_t ii = 0; ii < mMultiReplacements.size(); ++ii)
+    // Replace the children of each parent in one pass: a search for each of them would take time
+    // that grows with the square of their number. The order of one parent's entries is kept.
+    std::stable_sort(
+        mMultiReplacements.begin(), mMultiReplacements.end(),
+        [](const NodeReplaceWithMultipleEntry &a, const NodeReplaceWithMultipleEntry &b) {
+            return std::less<TIntermAggregateBase *>()(a.parent, b.parent);
+        });
+    for (size_t begin = 0, end = 0; begin < mMultiReplacements.size(); begin = end)
     {
-        const NodeReplaceWithMultipleEntry &replacement = mMultiReplacements[ii];
-        ASSERT(replacement.parent);
-        bool replaced = replacement.parent->replaceChildNodeWithMultiple(replacement.original,
-                                                                         replacement.replacements);
-        ASSERT(replaced);
+        TIntermAggregateBase *parent = mMultiReplacements[begin].parent;
+        ASSERT(parent);
+        std::unordered_map<TIntermNode *, const TIntermSequence *> replacements;
+        // A second entry for the same child has to find it in what the first one put in.
+        std::vector<const NodeReplaceWithMultipleEntry *> later;
+        for (; end < mMultiReplacements.size() && mMultiReplacements[end].parent == parent; ++end)
+        {
+            const NodeReplaceWithMultipleEntry &entry = mMultiReplacements[end];
+            if (!replacements.emplace(entry.original, &entry.replacements).second)
+            {
+                later.push_back(&entry);
+            }
+        }
+        parent->replaceChildNodesWithMultiple(&replacements);
+        ASSERT(replacements.empty());
+        for (const NodeReplaceWithMultipleEntry *entry : later)
+        {
+            bool replaced =
+                parent->replaceChildNodeWithMultiple(entry->original, entry->replacements);
+            ASSERT(replaced);
+        }
     }
 
     clearReplacementQueue();

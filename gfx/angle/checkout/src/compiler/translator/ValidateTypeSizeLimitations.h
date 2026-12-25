@@ -16,10 +16,12 @@ class TDiagnostics;
 
 // Returns true if the given shader does not violate certain
 // implementation-defined limits on the size of variables' types.
-bool ValidateTypeSizeLimitations(const ShBuiltInResources&,
+// |maxUniformVectors| is for the uniforms outside of blocks, all together. 0 means no limit.
+bool ValidateTypeSizeLimitations(const ShBuiltInResources &limits,
                                  TIntermNode *root,
                                  TSymbolTable *symbolTable,
-                                 TDiagnostics *diagnostics);
+                                 TDiagnostics *diagnostics,
+                                 unsigned int maxUniformVectors);
 
 }  // namespace sh
 

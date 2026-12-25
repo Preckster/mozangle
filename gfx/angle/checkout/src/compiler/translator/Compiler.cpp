@@ -723,9 +723,17 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         return false;
     }
 
-    if (shouldLimitTypeSizes() && !ValidateTypeSizeLimitations(mResources, root, &mSymbolTable, &mDiagnostics))
+    if (shouldLimitTypeSizes())
     {
-        return false;
+        const bool checkUniforms =
+            compileOptions.enforcePackingRestrictions && shouldCollectVariables(compileOptions);
+        const int maxUniformVectors =
+            checkUniforms ? GetMaxUniformVectorsForShaderType(mShaderType, mResources) : 0;
+        if (!ValidateTypeSizeLimitations(mResources, root, &mSymbolTable, &mDiagnostics,
+                                         maxUniformVectors))
+        {
+            return false;
+        }
     }
 
     if (!ValidateFragColorAndFragData(mShaderType, mShaderVersion, mSymbolTable, &mDiagnostics))

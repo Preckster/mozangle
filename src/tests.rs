@@ -94,3 +94,136 @@ gl_FragColor = vec4(0, 1, 0, 1);  // green
     let result = compiler.compile_and_translate(&[SHADER]).unwrap();
     assert!(result.contains(EXPECTED));
 }
+
+fn translate_webgl2(source: &str, resources: &BuiltInResources) -> Result<String, String> {
+    const FRAGMENT_SHADER: u32 = 0x8B30;
+
+    init();
+
+    let compiler =
+        ShaderValidator::for_webgl2(FRAGMENT_SHADER, Output::Glsl330Core, resources).unwrap();
+    let source = format!("#version 300 es\nprecision highp float;\n{source}");
+    compiler
+        .compile_and_translate(&[&source])
+        .map_err(|_| compiler.info_log())
+}
+
+#[test]
+fn test_size_of_a_variable() {
+    // The size in the std140 layout, in bytes.
+    for (declaration, size) in [
+        ("uniform B { float a; } b;", 16),
+        ("uniform B { float a; vec3 c; } b;", 32),
+        ("uniform B { vec3 a; float c; } b;", 16),
+        ("uniform B { float a; vec2 c; float d; } b;", 32),
+        ("uniform B { float a[3]; } b;", 48),
+        ("uniform B { float c; vec2 a[3]; float d; } b;", 80),
+        ("uniform B { mat3 a; } b;", 48),
+        ("uniform B { mat2x3 a[2]; } b;", 64),
+        ("uniform B { vec4 a; } b[3];", 48),
+        ("struct S { float a; }; uniform B { S s[3]; } b;", 48),
+        (
+            "struct S { vec3 a; vec2 c; }; uniform B { S s; float d; } b;",
+            48,
+        ),
+        (
+            "struct S { float a; }; struct T { S s[2]; float c; }; uniform B { T t[2]; } b;",
+            96,
+        ),
+        ("float a[5];", 80),
+        ("vec3 a;", 12),
+    ] {
+        let source = format!("{declaration} void main() {{}}");
+        let mut resources = BuiltInResources::default();
+        resources.MaxVariableSizeInBytes = size;
+        let result = translate_webgl2(&source, &resources);
+        assert!(result.is_ok(), "{} at {}: {:?}", declaration, size, result);
+
+        resources.MaxVariableSizeInBytes = size - 1;
+        let log = translate_webgl2(&source, &resources).expect_err(declaration);
+        assert!(
+            log.contains("Size of declared variable"),
+            "{}: {}", declaration, log
+        );
+    }
+}
+
+#[test]
+fn test_number_of_uniforms() {
+    let mut resources = BuiltInResources::default();
+    resources.MaxFragmentUniformVectors = 16;
+
+    for declaration in [
+        "uniform vec4 a[16];",
+        "uniform float a[16]; uniform vec3 b[16];",
+        "uniform mat4 a[4];",
+        "struct S { vec3 a; float b; }; uniform S s[16];",
+        "struct S { mat3 a; sampler2D b[3]; }; struct T { S s[5]; vec4 c; }; uniform T t;",
+        // Neither a block nor a declaration without a name counts.
+        "uniform vec4 a[16]; uniform B { vec4 c[16]; };",
+        "uniform vec4 a[16]; uniform B { vec4 c[16]; } b;",
+        "uniform vec4 a[16]; uniform struct S { vec4 c[16]; };",
+    ] {
+        let result = translate_webgl2(&format!("{declaration} void main() {{}}"), &resources);
+        assert!(result.is_ok(), "{}: {:?}", declaration, result);
+    }
+
+    for declaration in [
+        "uniform vec4 a[17];",
+        "uniform vec4 a[16]; uniform float b;",
+        "uniform vec4 a[16]; uniform sampler2D b;",
+        "uniform vec4 a[8], b[9];",
+        "struct S { vec3 a; float b; }; uniform S s[17];",
+        "struct S { vec4 a; }; struct T { S s[4]; }; uniform T t[4]; uniform S s;",
+    ] {
+        let log = translate_webgl2(&format!("{declaration} void main() {{}}"), &resources)
+            .expect_err(declaration);
+        assert!(log.contains("too many uniforms"), "{}: {}", declaration, log);
+    }
+}
+
+#[test]
+fn test_many_declarations_in_one() {
+    let resources = BuiltInResources::default();
+    let translate = |source: &str| {
+        translate_webgl2(
+            &format!("uniform float u; out vec4 o; void main() {{ {source} }}"),
+            &resources,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(
+        translate(
+            "float a = u, b = a + 1.0;; { float c = b, d = c * 2.0; ; o.x = c + d; } \
+             float e = b, f = e + 3.0; for (int i = 0; i < 2; i++) { float g = e, h = g; o.y += h; } \
+             o.z = a + f;"
+        ),
+        translate(
+            "float a = u; float b = a + 1.0; { float c = b; float d = c * 2.0; o.x = c + d; } \
+             float e = b; float f = e + 3.0; for (int i = 0; i < 2; i++) { float g = e; float h = g; o.y += h; } \
+             o.z = a + f;"
+        ),
+    );
+}
+
+#[test]
+fn test_comma() {
+    let resources = BuiltInResources::default();
+    let translate = |expression: &str| {
+        translate_webgl2(
+            &format!(
+                "uniform float u; out vec4 o; void main() {{ float a; o.x = ({expression}); }}"
+            ),
+            &resources,
+        )
+        .unwrap()
+    };
+
+    // Without a side effect the left side goes, with one it stays.
+    assert_eq!(translate("u, u + 1.0, 2.0"), translate("2.0"));
+    assert_eq!(translate("u, a = u, a"), translate("a = u, a"));
+    let kept = translate("a = u, 2.0, a");
+    assert!(kept.contains("2.0"), "{}", kept);
+    assert!(kept.contains("_ua = _uu"), "{}", kept);
+}
