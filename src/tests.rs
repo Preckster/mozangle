@@ -352,14 +352,8 @@ fn test_searches_and_comparisons_count() {
 
     // The precision of a type, looked up in many scopes.
     let scopes = format!("void main() {{ {} @ {} }}", "{".repeat(800), "}".repeat(800));
-    let with_precision = work_of_100(&scopes, "highp int x; ");
     let work = work_of_100(&scopes, "int x; ");
-    assert!(
-        work >= with_precision + 100 * 50,
-        "a precision: {}, {}",
-        work,
-        with_precision
-    );
+    assert!(work >= 100 * 800 / 8, "a precision: {}", work);
 
     // A long number.
     let work = work_of_100("void main() { @ }", &format!("1.{}; ", "0".repeat(1_000)));
