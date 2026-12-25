@@ -14,6 +14,7 @@
 
 #include "compiler/translator/ImmutableStringBuilder.h"
 #include "compiler/translator/SymbolTable.h"
+#include "compiler/translator/util.h"
 
 namespace sh
 {
@@ -230,7 +231,10 @@ ImmutableString TFunction::buildMangledName() const
 
     for (size_t i = 0u; i < mParamCount; ++i)
     {
-        newName += mParameters[i]->getType().getMangledName();
+        if (!AppendMangledTypeName(mParameters[i]->getType(), mParamCount, &newName))
+        {
+            break;
+        }
     }
     return ImmutableString(newName);
 }

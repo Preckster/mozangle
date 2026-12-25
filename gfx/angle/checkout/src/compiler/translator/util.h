@@ -8,6 +8,7 @@
 #define COMPILER_TRANSLATOR_UTIL_H_
 
 #include <stack>
+#include <string>
 
 #include <GLSLANG/ShaderLang.h>
 #include "angle_gl.h"
@@ -101,6 +102,11 @@ bool IsPrecisionApplicableToType(TBasicType type);
 
 // Whether this is the name of a built-in that can be redeclared by the shader.
 bool IsRedeclarableBuiltIn(const ImmutableString &name);
+
+// Adds the type of one of |paramCount| parameters to the mangled name of a function, which ends with
+// '('. Returns false if a long name would exceed the limit for the work. The name is short then, no
+// type has it, and only a function with as many parameters can have the same one.
+bool AppendMangledTypeName(const TType &type, size_t paramCount, std::string *name);
 
 size_t FindFieldIndex(const TFieldList &fieldList, const char *fieldName);
 }  // namespace sh

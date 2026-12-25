@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstring>
 
 namespace sh
 {
@@ -796,51 +797,35 @@ void TType::createSamplerSymbols(const ImmutableString &namePrefix,
 }
 
 TFieldListCollection::TFieldListCollection(const TFieldList *fields)
-    : mFields(fields), mObjectSize(0), mDeepestNesting(0)
+    : mFields(fields), mObjectSize(0), mDeepestNesting(0), mLocationCount(-1)
 {}
 
-bool TFieldListCollection::containsArrays() const
+const TFieldListCollection::Contents &TFieldListCollection::contents() const
 {
-    for (const auto *field : *mFields)
+    if (mContents.known)
     {
-        const TType *fieldType = field->type();
-        if (fieldType->isArray() || fieldType->isStructureContainingArrays())
-            return true;
+        return mContents;
     }
-    return false;
-}
 
-bool TFieldListCollection::containsMatrices() const
-{
+    GetGlobalPoolAllocator()->addWork(mFields->size() / 8);
     for (const auto *field : *mFields)
     {
         const TType *fieldType = field->type();
-        if (fieldType->isMatrix() || fieldType->isStructureContainingMatrices())
-            return true;
+        mContents.arrays |= fieldType->isArray();
+        mContents.matrices |= fieldType->isMatrix();
+        mContents.samplers |= IsSampler(fieldType->getBasicType());
+        mContents.types.set(fieldType->getBasicType());
+        if (fieldType->getStruct() != nullptr)
+        {
+            const Contents &inner = fieldType->getStruct()->contents();
+            mContents.arrays |= inner.arrays;
+            mContents.matrices |= inner.matrices;
+            mContents.samplers |= inner.samplers;
+            mContents.types |= inner.types;
+        }
     }
-    return false;
-}
-
-bool TFieldListCollection::containsType(TBasicType type) const
-{
-    for (const auto *field : *mFields)
-    {
-        const TType *fieldType = field->type();
-        if (fieldType->getBasicType() == type || fieldType->isStructureContainingType(type))
-            return true;
-    }
-    return false;
-}
-
-bool TFieldListCollection::containsSamplers() const
-{
-    for (const auto *field : *mFields)
-    {
-        const TType *fieldType = field->type();
-        if (IsSampler(fieldType->getBasicType()) || fieldType->isStructureContainingSamplers())
-            return true;
-    }
-    return false;
+    mContents.known = true;
+    return mContents;
 }
 
 TString TFieldListCollection::buildMangledFieldList() const
@@ -848,7 +833,16 @@ TString TFieldListCollection::buildMangledFieldList() const
     TString mangledName;
     for (const auto *field : *mFields)
     {
-        mangledName += field->type()->getMangledName();
+        // Structs in structs multiply the length. The compile fails when the limit is exceeded, so
+        // the name does not have to be complete then.
+        const char *fieldName   = field->type()->getMangledName();
+        const size_t nameLength = strlen(fieldName);
+        GetGlobalPoolAllocator()->addWork(nameLength / 16);
+        if (GetGlobalPoolAllocator()->isWorkLimitExceeded())
+        {
+            break;
+        }
+        mangledName.append(fieldName, nameLength);
     }
     return mangledName;
 }
@@ -875,6 +869,13 @@ size_t TFieldListCollection::objectSize() const
 }
 
 int TFieldListCollection::getLocationCount() const
+{
+    if (mLocationCount < 0)
+        mLocationCount = calculateLocationCount();
+    return mLocationCount;
+}
+
+int TFieldListCollection::calculateLocationCount() const
 {
     int count = 0;
     for (const TField *field : *mFields)

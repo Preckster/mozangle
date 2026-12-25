@@ -262,8 +262,182 @@ fn test_a_source_is_not_read_to_its_end() {
     assert!(first < all / 50, "{} of {}", first, all);
 }
 
+/// A constant |d| of 4,096 numbers, in structs in structs.
+fn large_constant() -> String {
+    let eight = |part: &str| vec![part; 8].join(", ");
+    let fields = |of: &str| format!("{of} a, b, c, d, e, f, g, h;");
+    format!(
+        "struct A {{ {} }}; struct B {{ {} }}; struct C {{ {} }}; struct D {{ {} }}; \
+         const A a = A({}); const B b = B({}); const C c = C({}); const D d = D({});",
+        fields("float"),
+        fields("A"),
+        fields("B"),
+        fields("C"),
+        eight("1.0"),
+        eight("a"),
+        eight("b"),
+        eight("c"),
+    )
+}
+
+/// Structs in structs, D the outermost, each with |count| members.
+fn nested_structs(count: usize) -> String {
+    let mut source = String::new();
+    for (name, member) in [("A", "float"), ("B", "A"), ("C", "B"), ("D", "C")] {
+        let names: Vec<String> = (0..count).map(|i| format!("m{i}")).collect();
+        source += &format!("struct {name} {{ {member} {}; }}; ", names.join(", "));
+    }
+    source
+}
+
+/// The work for a source, valid or not, and the log.
+fn work_and_log(source: &str, limit: u64) -> (u64, String) {
+    init();
+    let mut resources = BuiltInResources::default();
+    resources.MaxTranslationWork = limit;
+    let compiler =
+        ShaderValidator::for_webgl2(0x8B30, Output::Glsl330Core, &resources).unwrap();
+    let source = format!("#version 300 es\nprecision highp float;\n{source}");
+    let _ = compiler.compile(&[&source], CompileOptions::mozangle());
+    (compiler.translation_work(), compiler.info_log())
+}
+
+/// The work that 100 more of |part| in the main function take.
+fn work_of_100(before: &str, part: &str) -> u64 {
+    let work = |count: usize| {
+        let source = before.replace("@", &part.repeat(count));
+        work_and_log(&source, 0).0
+    };
+    work(200) - work(100)
+}
+
+#[test]
+fn test_searches_and_comparisons_count() {
+    // A comparison of large constants.
+    let work = work_of_100(&format!("{} void main() {{ @ }}", large_constant()), "d == d; ");
+    assert!(work >= 100 * 4_096 / 8, "a comparison: {}", work);
+
+    // The search for a member by its name, in a struct and in a block.
+    let names: Vec<String> = (0..2_000).map(|i| format!("m{i}")).collect();
+    let fields = format!("float {};", names.join(", "));
+    for before in [
+        format!("struct S {{ {fields} }}; void main() {{ S s; @ }}"),
+        format!("uniform S {{ {fields} }} s; void main() {{ @ }}"),
+    ] {
+        let work = work_of_100(&before, "s.m1999; ");
+        assert!(work >= 100 * 600, "a member: {}", work);
+        let work = work_of_100(&before, "s.m0; ");
+        assert!(work < 100 * 100, "the first member: {}", work);
+    }
+
+    // The place of a member in a constant, on top of the search for its name.
+    let ones = vec!["1.0"; 2_000].join(", ");
+    let work = work_of_100(
+        &format!("struct S {{ {fields} }}; const S s = S({ones}); void main() {{ @ }}"),
+        "s.m1999; ",
+    );
+    assert!(work >= 100 * 1_100, "a member of a constant: {}", work);
+
+    // A long name, looked up in many scopes.
+    let name = "n".repeat(1_000);
+    let work = work_of_100(
+        &format!(
+            "uniform float {name}; void main() {{ {} @ {} }}",
+            "{".repeat(200),
+            "}".repeat(200)
+        ),
+        &format!("{name}; "),
+    );
+    assert!(work >= 100 * 200 * 1_000 / 64, "a long name: {}", work);
+
+    // The precision of a type, looked up in many scopes.
+    let scopes = format!("void main() {{ {} @ {} }}", "{".repeat(800), "}".repeat(800));
+    let with_precision = work_of_100(&scopes, "highp int x; ");
+    let work = work_of_100(&scopes, "int x; ");
+    assert!(
+        work >= with_precision + 100 * 50,
+        "a precision: {}, {}",
+        work,
+        with_precision
+    );
+
+    // A long number.
+    let work = work_of_100("void main() { @ }", &format!("1.{}; ", "0".repeat(1_000)));
+    assert!(work >= 100 * 1_000 / 16, "a long number: {}", work);
+
+    // Whether the arguments of a constructor are constant.
+    let commas = |count: usize| {
+        let source = format!(
+            "struct S {{ {fields} }}; uniform float u; void main() {{ {}S({}, u){}; }}",
+            "(u, ".repeat(count),
+            vec!["1.0"; 1_999].join(", "),
+            ")".repeat(count)
+        );
+        work_and_log(&source, 0).0
+    };
+    let work = commas(60) - commas(20);
+    assert!(work >= 40 * 2_000 / 16, "constant arguments: {}", work);
+}
+
+#[test]
+fn test_members_with_the_same_name() {
+    let errors = |source: &str| {
+        let (_, log) = work_and_log(source, 0);
+        log.matches("duplicate field name").count()
+    };
+    for (fields, count) in [
+        ("float a, b; vec2 c;", 0),
+        ("float a, a;", 1),
+        ("float a; vec2 a;", 1),
+        ("float a, b, a; float a, b;", 3),
+    ] {
+        for source in [
+            format!("struct S {{ {fields} }}; void main() {{}}"),
+            format!("uniform S {{ {fields} }} s; void main() {{}}"),
+            // Other lists have names of their own.
+            format!("struct T {{ {fields} }} t; struct S {{ float a, b, c; }}; void main() {{}}"),
+        ] {
+            assert_eq!(errors(&source), count, "{}", source);
+        }
+    }
+    let many = vec!["a"; 500].join(", ");
+    let source = format!("struct S {{ float {many}; }}; void main() {{}}");
+    assert_eq!(errors(&source), 499);
+}
+
+#[test]
+fn test_types_in_types() {
+    // What a struct contains is asked at each declaration, and collected only once.
+    let source = format!("{} void main() {{ @ }}", nested_structs(16));
+    let work = work_of_100(&source, "{ D d; } ");
+    assert!(work < 100 * 200, "declarations: {}", work);
+
+    // The names of functions hold the names of the types of all parameters.
+    let limit = 100_000;
+    for source in [
+        format!("{} void f(D d) {{}} void main() {{}}", nested_structs(30)),
+        format!(
+            "{} void f(C c) {{}} void main() {{ C c; f({}); }}",
+            nested_structs(16),
+            vec!["c"; 1_000].join(", ")
+        ),
+    ] {
+        let (work, log) = work_and_log(&source, limit);
+        assert!(log.contains("too much work"), "{}", log);
+        assert!(work <= 2 * limit, "{}", work);
+    }
+
+    // A struct that is nested too deep is not nested further, so the next ones are not too deep.
+    let mut source = "struct S0 { float a; }; ".to_owned();
+    for i in 1..12 {
+        source += &format!("struct S{i} {{ S{} a; }}; ", i - 1);
+    }
+    let (_, log) = work_and_log(&(source + "void main() {}"), 0);
+    assert_eq!(log.matches("maximum allowed nesting level").count(), 2, "{}", log);
+}
+
 /// Sources whose work is in different parts of the translation.
-fn long_sources() -> [String; 4] {
+fn long_sources() -> [String; 5] {
     let many = |count: usize, part: &str| part.repeat(count);
     let functions: String = (0..100)
         .map(|i| format!("void f{i}(out S s) {{ s.a.x = 1.0; }} "))
@@ -271,6 +445,11 @@ fn long_sources() -> [String; 4] {
     let calls: String = (0..100).map(|i| format!("f{i}(s); ")).collect();
     let fields: String = (0..50).map(|i| format!("vec4 b{i}; ")).collect();
     [
+        format!(
+            "{} void main() {{ {} }}",
+            large_constant(),
+            many(500, "d == d; ")
+        ),
         format!("void main() {{ float a; {} }}", many(5_000, "a += 1.0; ")),
         format!("void main() {{ float a; a = {} 1.0; }}", many(200, "a + ")),
         format!(

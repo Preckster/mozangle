@@ -9,6 +9,7 @@
 
 #include "compiler/translator/FunctionLookup.h"
 #include "compiler/translator/ImmutableStringBuilder.h"
+#include "compiler/translator/util.h"
 
 namespace sh
 {
@@ -82,7 +83,10 @@ ImmutableString TFunctionLookup::GetMangledName(const char *functionName,
 
     for (TIntermNode *argument : arguments)
     {
-        newName += argument->getAsTyped()->getType().getMangledName();
+        if (!AppendMangledTypeName(argument->getAsTyped()->getType(), arguments.size(), &newName))
+        {
+            break;
+        }
     }
     return ImmutableString(newName);
 }
