@@ -161,6 +161,7 @@ fn test_number_of_uniforms() {
         "struct S { mat3 a; sampler2D b[3]; }; struct T { S s[5]; vec4 c; }; uniform T t;",
         // Neither a block nor a declaration without a name counts.
         "uniform vec4 a[16]; uniform B { vec4 c[16]; };",
+        "uniform vec4 a[16]; uniform B { vec4 c[16]; } b;",
         "uniform vec4 a[16]; uniform struct S { vec4 c[16]; };",
     ] {
         let result = translate_webgl2(&format!("{declaration} void main() {{}}"), &resources);
