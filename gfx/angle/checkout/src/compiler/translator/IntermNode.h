@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <queue>
+#include <unordered_map>
 
 #include "common/angleutils.h"
 #include "compiler/translator/Common.h"
@@ -596,6 +597,9 @@ class TIntermAggregateBase
     virtual const TIntermSequence *getSequence() const = 0;
 
     bool replaceChildNodeWithMultiple(TIntermNode *original, const TIntermSequence &replacements);
+    // The same for many children, in one pass. Takes what it replaced out of |replacements|.
+    void replaceChildNodesWithMultiple(
+        std::unordered_map<TIntermNode *, const TIntermSequence *> *replacements);
     bool insertChildNodes(TIntermSequence::size_type position, const TIntermSequence &insertions);
 
   protected:

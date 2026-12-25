@@ -1,0 +1,490 @@
+diff --git a/gfx/angle/checkout/src/compiler/translator/Compiler.cpp b/gfx/angle/checkout/src/compiler/translator/Compiler.cpp
+index 05c1f8e..c2a88e4 100644
+--- a/gfx/angle/checkout/src/compiler/translator/Compiler.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/Compiler.cpp
+@@ -723,9 +723,17 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
+         return false;
+     }
+ 
+-    if (shouldLimitTypeSizes() && !ValidateTypeSizeLimitations(mResources, root, &mSymbolTable, &mDiagnostics))
+-    {
+-        return false;
++    if (shouldLimitTypeSizes())
++    {
++        const bool checkUniforms =
++            compileOptions.enforcePackingRestrictions && shouldCollectVariables(compileOptions);
++        const int maxUniformVectors =
++            checkUniforms ? GetMaxUniformVectorsForShaderType(mShaderType, mResources) : 0;
++        if (!ValidateTypeSizeLimitations(mResources, root, &mSymbolTable, &mDiagnostics,
++                                         maxUniformVectors))
++        {
++            return false;
++        }
+     }
+ 
+     if (!ValidateFragColorAndFragData(mShaderType, mShaderVersion, mSymbolTable, &mDiagnostics))
+diff --git a/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp b/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp
+index c36dce9..d00e15d 100644
+--- a/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/IntermNode.cpp
+@@ -550,6 +550,25 @@ bool TIntermAggregateBase::replaceChildNodeWithMultiple(TIntermNode *original,
+     return false;
+ }
+ 
++void TIntermAggregateBase::replaceChildNodesWithMultiple(
++    std::unordered_map<TIntermNode *, const TIntermSequence *> *replacements)
++{
++    TIntermSequence replaced;
++    replaced.reserve(getSequence()->size() + replacements->size());
++    for (TIntermNode *child : *getSequence())
++    {
++        const auto replacement = replacements->find(child);
++        if (replacement == replacements->end())
++        {
++            replaced.push_back(child);
++            continue;
++        }
++        replaced.insert(replaced.end(), replacement->second->begin(), replacement->second->end());
++        replacements->erase(replacement);
++    }
++    *getSequence() = std::move(replaced);
++}
++
+ bool TIntermAggregateBase::insertChildNodes(TIntermSequence::size_type position,
+                                             const TIntermSequence &insertions)
+ {
+@@ -2177,7 +2196,11 @@ TIntermTyped *TIntermBinary::fold(TDiagnostics *diagnostics)
+     {
+         case EOpComma:
+         {
+-            if (mLeft->hasSideEffects())
++            // A comma expression on the left was folded before this one, and is only still there
++            // because of its side effects. Asking it again would visit the whole chain each time.
++            const TIntermBinary *leftBinary = mLeft->getAsBinaryNode();
++            if ((leftBinary != nullptr && leftBinary->getOp() == EOpComma) ||
++                mLeft->hasSideEffects())
+             {
+                 return this;
+             }
+diff --git a/gfx/angle/checkout/src/compiler/translator/IntermNode.h b/gfx/angle/checkout/src/compiler/translator/IntermNode.h
+index 81b5fcc..22743c3 100644
+--- a/gfx/angle/checkout/src/compiler/translator/IntermNode.h
++++ b/gfx/angle/checkout/src/compiler/translator/IntermNode.h
+@@ -20,6 +20,7 @@
+ 
+ #include <algorithm>
+ #include <queue>
++#include <unordered_map>
+ 
+ #include "common/angleutils.h"
+ #include "compiler/translator/Common.h"
+@@ -596,6 +597,9 @@ class TIntermAggregateBase
+     virtual const TIntermSequence *getSequence() const = 0;
+ 
+     bool replaceChildNodeWithMultiple(TIntermNode *original, const TIntermSequence &replacements);
++    // The same for many children, in one pass. Takes what it replaced out of |replacements|.
++    void replaceChildNodesWithMultiple(
++        std::unordered_map<TIntermNode *, const TIntermSequence *> *replacements);
+     bool insertChildNodes(TIntermSequence::size_type position, const TIntermSequence &insertions);
+ 
+   protected:
+diff --git a/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp b/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp
+index 5ad497a..4ffde49 100644
+--- a/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.cpp
+@@ -6,10 +6,17 @@
+ 
+ #include "compiler/translator/ValidateTypeSizeLimitations.h"
+ 
++#include <limits>
++#include <unordered_map>
++
++#include <anglebase/numerics/safe_math.h>
++
+ #include "angle_gl.h"
++#include "common/utilities.h"
+ #include "compiler/translator/Diagnostics.h"
+ #include "compiler/translator/Symbol.h"
+ #include "compiler/translator/SymbolTable.h"
++#include "compiler/translator/VariablePacker.h"
+ #include "compiler/translator/blocklayout.h"
+ #include "compiler/translator/tree_util/IntermTraverse.h"
+ #include "compiler/translator/util.h"
+@@ -20,16 +27,30 @@ namespace sh
+ namespace
+ {
+ 
++using CheckedSize = angle::base::CheckedNumeric<size_t>;
++
++struct TypeSize
++{
++    // In the std140 layout, counted in components.
++    CheckedSize components = 0;
++    size_t alignment       = 1;
++    // By the packing rules of the GLSL ES 1.00.17 spec, Appendix A, section 7.
++    CheckedSize packedComponents = 0;
++};
++
+ // Traverses intermediate tree to ensure that the shader does not
+ // exceed certain implementation-defined limits on the sizes of types.
+-// Some code was copied from the CollectVariables pass.
+ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
+ {
+   public:
+-    ValidateTypeSizeLimitationsTraverser(const ShBuiltInResources& limits, TSymbolTable *symbolTable, TDiagnostics *diagnostics)
++    ValidateTypeSizeLimitationsTraverser(const ShBuiltInResources &limits,
++                                         TSymbolTable *symbolTable,
++                                         TDiagnostics *diagnostics,
++                                         unsigned int maxUniformVectors)
+         : TIntermTraverser(true, false, false, symbolTable),
+           mLimits(limits),
+           mDiagnostics(diagnostics),
++          mMaxUniformVectors(maxUniformVectors),
+           mTotalPrivateVariablesSize(0)
+     {
+         ASSERT(diagnostics);
+@@ -64,21 +85,12 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
+ 
+             const TType &variableType = asSymbol->getType();
+ 
+-            // Create a ShaderVariable from which to compute
+-            // (conservative) sizing information.
+-            ShaderVariable shaderVar;
+-            setCommonVariableProperties(variableType, variable, &shaderVar);
+-
+             // Compute the std140 layout of this variable, assuming
+             // it's a member of a block (which it might not be).
+-            Std140BlockEncoder layoutEncoder;
+-            BlockEncoderVisitor visitor("", "", &layoutEncoder);
+-            // Since the size limit's arbitrary, it doesn't matter
+-            // whether the row-major layout is correctly determined.
+-            bool isRowMajorLayout = false;
+-            TraverseShaderVariable(shaderVar, isRowMajorLayout, &visitor);
+-            if (mLimits.MaxVariableSizeInBytes &&
+-                layoutEncoder.getCurrentOffset() > mLimits.MaxVariableSizeInBytes)
++            const TypeSize typeSize = getTypeSize(variableType);
++            const size_t variableSize =
++                ValueOrMax(typeSize.components * BlockLayoutEncoder::kBytesPerComponent);
++            if (mLimits.MaxVariableSizeInBytes && variableSize > mLimits.MaxVariableSizeInBytes)
+             {
+                 error(asSymbol->getLine(),
+                       "Size of declared variable exceeds implementation-defined limit",
+@@ -91,14 +103,24 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
+                                    variableType.getQualifier() == EvqConst;
+             if (isPrivate)
+             {
+-                if (mLimits.MaxPrivateVariableSizeInBytes && layoutEncoder.getCurrentOffset() > mLimits.MaxPrivateVariableSizeInBytes)
++                if (mLimits.MaxPrivateVariableSizeInBytes &&
++                    variableSize > mLimits.MaxPrivateVariableSizeInBytes)
+                 {
+                     error(asSymbol->getLine(),
+                           "Size of declared private variable exceeds implementation-defined limit",
+                           asSymbol->getName());
+                     return false;
+                 }
+-                mTotalPrivateVariablesSize += layoutEncoder.getCurrentOffset();
++                mTotalPrivateVariablesSize += variableSize;
++            }
++
++            // The uniforms that CollectVariables will list. A declaration without a name is pruned
++            // before that.
++            if (variableType.getQualifier() == EvqUniform &&
++                variableType.getInterfaceBlock() == nullptr &&
++                variable.symbolType() != SymbolType::Empty)
++            {
++                mTotalUniformComponents += typeSize.packedComponents;
+             }
+         }
+ 
+@@ -116,129 +138,131 @@ class ValidateTypeSizeLimitationsTraverser : public TIntermTraverser
+         }
+     }
+ 
++    // CheckVariablesInPackingLimits lists each element of each uniform before it packs them. Every
++    // component has a place of its own there, so more components than places never fit.
++    void validateTotalUniformComponents()
++    {
++        constexpr uint64_t kComponentsPerVector = 4;
++        if (mMaxUniformVectors != 0 &&
++            ValueOrMax(mTotalUniformComponents) > kComponentsPerVector * mMaxUniformVectors)
++        {
++            mDiagnostics->globalError("too many uniforms");
++        }
++    }
++
+   private:
++    static size_t ValueOrMax(const CheckedSize &size)
++    {
++        return size.ValueOrDefault(std::numeric_limits<size_t>::max());
++    }
++
++    static CheckedSize Align(CheckedSize size, size_t alignment)
++    {
++        size += alignment - 1;
++        size /= alignment;
++        size *= alignment;
++        return size;
++    }
++
+     void error(TSourceLoc loc, const char *reason, const ImmutableString &token)
+     {
+         mDiagnostics->error(loc, reason, token.data());
+     }
+ 
+-    void setFieldOrVariableProperties(const TType &type,
+-                                      bool staticUse,
+-                                      bool isShaderIOBlock,
+-                                      bool isPatch,
+-                                      ShaderVariable *variableOut) const
++    // Looks at the type only, not at each element of an array: the time does not depend on the
++    // sizes of the arrays.
++    TypeSize getTypeSize(const TType &type)
+     {
+-        ASSERT(variableOut);
++        constexpr size_t kRegister = BlockLayoutEncoder::kComponentsPerRegister;
+ 
+-        variableOut->staticUse       = staticUse;
+-        variableOut->isShaderIOBlock = isShaderIOBlock;
+-        variableOut->isPatch         = isPatch;
+-
+-        const TStructure *structure           = type.getStruct();
+-        const TInterfaceBlock *interfaceBlock = type.getInterfaceBlock();
+-        if (structure)
++        TypeSize size;
++        if (type.getStruct() != nullptr)
+         {
+-            // Structures use a NONE type that isn't exposed outside ANGLE.
+-            variableOut->type = GL_NONE;
+-            if (structure->symbolType() != SymbolType::Empty)
+-            {
+-                variableOut->structOrBlockName = structure->name().data();
+-            }
+-
+-            const TFieldList &fields = structure->fields();
+-
+-            for (const TField *field : fields)
+-            {
+-                // Regardless of the variable type (uniform, in/out etc.) its fields are always
+-                // plain ShaderVariable objects.
+-                ShaderVariable fieldVariable;
+-                setFieldProperties(*field->type(), field->name(), staticUse, isShaderIOBlock,
+-                                   isPatch, &fieldVariable);
+-                variableOut->fields.push_back(fieldVariable);
+-            }
++            size = getSizeOfFields(type.getStruct());
+         }
+-        else if (interfaceBlock && isShaderIOBlock)
++        else if (type.getInterfaceBlock() != nullptr)
+         {
+-            variableOut->type = GL_NONE;
+-            if (interfaceBlock->symbolType() != SymbolType::Empty)
++            size = getSizeOfFields(type.getInterfaceBlock());
++        }
++        else
++        {
++            const GLenum glType   = GLVariableType(type);
++            size.packedComponents = static_cast<size_t>(GetTypePackingRows(glType)) *
++                                    static_cast<size_t>(GetTypePackingComponentsPerRow(glType));
++            if (gl::IsOpaqueType(glType))
+             {
+-                variableOut->structOrBlockName = interfaceBlock->name().data();
++                // Takes no space in a block.
+             }
+-            const TFieldList &fields = interfaceBlock->fields();
+-            for (const TField *field : fields)
++            else if (gl::IsMatrixType(glType))
+             {
+-                ShaderVariable fieldVariable;
+-                setFieldProperties(*field->type(), field->name(), staticUse, true, isPatch,
+-                                   &fieldVariable);
+-                fieldVariable.isShaderIOBlock = true;
+-                variableOut->fields.push_back(fieldVariable);
++                // Since the size limit's arbitrary, it doesn't matter
++                // whether the row-major layout is correctly determined.
++                size.components =
++                    static_cast<size_t>(gl::MatrixRegisterCount(glType, false)) * kRegister;
++                size.alignment = kRegister;
++            }
++            else
++            {
++                const size_t count = static_cast<size_t>(gl::VariableComponentCount(glType));
++                size.components    = type.isArray() ? kRegister : count;
++                size.alignment     = type.isArray() ? kRegister : ComponentAlignment(count);
+             }
+-        }
+-        else
+-        {
+-            variableOut->type      = GLVariableType(type);
+-            variableOut->precision = GLVariablePrecision(type);
+         }
+ 
+-        const TSpan<const unsigned int> &arraySizes = type.getArraySizes();
+-        if (!arraySizes.empty())
++        for (unsigned int arraySize : type.getArraySizes())
+         {
+-            variableOut->arraySizes.assign(arraySizes.begin(), arraySizes.end());
+-            // WebGL does not support tessellation shaders; removed
+-            // code specific to that shader type.
++            size.components *= arraySize;
++            size.packedComponents *= arraySize;
+         }
++        return size;
+     }
+ 
+-    void setFieldProperties(const TType &type,
+-                            const ImmutableString &name,
+-                            bool staticUse,
+-                            bool isShaderIOBlock,
+-                            bool isPatch,
+-                            ShaderVariable *variableOut) const
+-    {
+-        ASSERT(variableOut);
+-        setFieldOrVariableProperties(type, staticUse, isShaderIOBlock, isPatch, variableOut);
+-        variableOut->name.assign(name.data(), name.length());
+-    }
+-
+-    void setCommonVariableProperties(const TType &type,
+-                                     const TVariable &variable,
+-                                     ShaderVariable *variableOut) const
++    TypeSize getSizeOfFields(const TFieldListCollection *collection)
+     {
+-        ASSERT(variableOut);
+-
+-        // Shortcut some processing that's unnecessary for this analysis.
+-        const bool staticUse       = true;
+-        const bool isShaderIOBlock = type.getInterfaceBlock() != nullptr;
+-        const bool isPatch         = false;
+-
+-        setFieldOrVariableProperties(type, staticUse, isShaderIOBlock, isPatch, variableOut);
+-
+-        const bool isNamed = variable.symbolType() != SymbolType::Empty;
++        const auto known = mSizesOfFields.find(collection);
++        if (known != mSizesOfFields.end())
++        {
++            return known->second;
++        }
+ 
+-        if (isNamed)
++        TypeSize size;
++        size.alignment = BlockLayoutEncoder::kComponentsPerRegister;
++        for (const TField *field : collection->fields())
+         {
+-            variableOut->name.assign(variable.name().data(), variable.name().length());
++            const TypeSize fieldSize = getTypeSize(*field->type());
++            size.components          = Align(size.components, fieldSize.alignment);
++            size.components += fieldSize.components;
++            size.packedComponents += fieldSize.packedComponents;
+         }
++        size.components = Align(size.components, size.alignment);
++
++        mSizesOfFields.emplace(collection, size);
++        return size;
+     }
+ 
+-    const ShBuiltInResources& mLimits;
++    const ShBuiltInResources &mLimits;
+     TDiagnostics *mDiagnostics;
+-    std::vector<int> mLoopSymbolIds;
++    // 0 if the packing rules are not enforced.
++    const unsigned int mMaxUniformVectors;
+ 
++    std::unordered_map<const TFieldListCollection *, TypeSize> mSizesOfFields;
+     size_t mTotalPrivateVariablesSize;
++    CheckedSize mTotalUniformComponents = 0;
+ };
+ 
+ }  // namespace
+ 
+-bool ValidateTypeSizeLimitations(const ShBuiltInResources& limits,
++bool ValidateTypeSizeLimitations(const ShBuiltInResources &limits,
+                                  TIntermNode *root,
+                                  TSymbolTable *symbolTable,
+-                                 TDiagnostics *diagnostics)
++                                 TDiagnostics *diagnostics,
++                                 unsigned int maxUniformVectors)
+ {
+-    ValidateTypeSizeLimitationsTraverser validate(limits, symbolTable, diagnostics);
++    ValidateTypeSizeLimitationsTraverser validate(limits, symbolTable, diagnostics,
++                                                  maxUniformVectors);
+     root->traverse(&validate);
+     validate.validateTotalPrivateVariableSize();
++    validate.validateTotalUniformComponents();
+     return diagnostics->numErrors() == 0;
+ }
+ 
+diff --git a/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.h b/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.h
+index 4192518..9bc31e4 100644
+--- a/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.h
++++ b/gfx/angle/checkout/src/compiler/translator/ValidateTypeSizeLimitations.h
+@@ -16,10 +16,12 @@ class TDiagnostics;
+ 
+ // Returns true if the given shader does not violate certain
+ // implementation-defined limits on the size of variables' types.
+-bool ValidateTypeSizeLimitations(const ShBuiltInResources&,
++// |maxUniformVectors| is for the uniforms outside of blocks, all together. 0 means no limit.
++bool ValidateTypeSizeLimitations(const ShBuiltInResources &limits,
+                                  TIntermNode *root,
+                                  TSymbolTable *symbolTable,
+-                                 TDiagnostics *diagnostics);
++                                 TDiagnostics *diagnostics,
++                                 unsigned int maxUniformVectors);
+ 
+ }  // namespace sh
+ 
+diff --git a/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp b/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp
+index c4bbe1f..8e185ce 100644
+--- a/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp
++++ b/gfx/angle/checkout/src/compiler/translator/tree_util/IntermTraverse.cpp
+@@ -6,6 +6,9 @@
+ 
+ #include "compiler/translator/tree_util/IntermTraverse.h"
+ 
++#include <functional>
++#include <unordered_map>
++
+ #include "compiler/translator/Compiler.h"
+ #include "compiler/translator/InfoSink.h"
+ #include "compiler/translator/SymbolTable.h"
+@@ -572,13 +575,36 @@ bool TIntermTraverser::updateTree(TCompiler *compiler, TIntermNode *node)
+             }
+         }
+     }
+-    for (size_t ii = 0; ii < mMultiReplacements.size(); ++ii)
++    // Replace the children of each parent in one pass: a search for each of them would take time
++    // that grows with the square of their number. The order of one parent's entries is kept.
++    std::stable_sort(
++        mMultiReplacements.begin(), mMultiReplacements.end(),
++        [](const NodeReplaceWithMultipleEntry &a, const NodeReplaceWithMultipleEntry &b) {
++            return std::less<TIntermAggregateBase *>()(a.parent, b.parent);
++        });
++    for (size_t begin = 0, end = 0; begin < mMultiReplacements.size(); begin = end)
+     {
+-        const NodeReplaceWithMultipleEntry &replacement = mMultiReplacements[ii];
+-        ASSERT(replacement.parent);
+-        bool replaced = replacement.parent->replaceChildNodeWithMultiple(replacement.original,
+-                                                                         replacement.replacements);
+-        ASSERT(replaced);
++        TIntermAggregateBase *parent = mMultiReplacements[begin].parent;
++        ASSERT(parent);
++        std::unordered_map<TIntermNode *, const TIntermSequence *> replacements;
++        // A second entry for the same child has to find it in what the first one put in.
++        std::vector<const NodeReplaceWithMultipleEntry *> later;
++        for (; end < mMultiReplacements.size() && mMultiReplacements[end].parent == parent; ++end)
++        {
++            const NodeReplaceWithMultipleEntry &entry = mMultiReplacements[end];
++            if (!replacements.emplace(entry.original, &entry.replacements).second)
++            {
++                later.push_back(&entry);
++            }
++        }
++        parent->replaceChildNodesWithMultiple(&replacements);
++        ASSERT(replacements.empty());
++        for (const NodeReplaceWithMultipleEntry *entry : later)
++        {
++            bool replaced =
++                parent->replaceChildNodeWithMultiple(entry->original, entry->replacements);
++            ASSERT(replaced);
++        }
+     }
+ 
+     clearReplacementQueue();
